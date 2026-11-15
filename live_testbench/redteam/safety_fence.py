@@ -100,7 +100,8 @@ def _verify_raw_dev(raw_dev: Optional[Path], allow_loopback_img: Optional[Path])
     if allow_loopback_img is not None:
         if not _verify_loopback_image(allow_loopback_img):
             raise SafetyFenceViolation(
-                f"--allow-loopback-img must be a file strictly inside {LOOPBACK_ROOT}: {allow_loopback_img}"
+                f"--allow-loopback-img must be a file strictly inside "
+                f"{LOOPBACK_ROOT}: {allow_loopback_img}"
             )
         return dev
     serial = _read_block_device_serial(dev)

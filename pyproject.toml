@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ssd-silicon-guard"
+name = "ssd-ransomware-guard"
 version = "1.0.0"
-description = "Zero-Training Ternary NVMe SSD Ransomware & Wiper Guard with CoW FTL Containment Engine"
+description = "An 89 KB ternary System-1 decision model in SSD SRAM for zero-byte-loss ransomware rollback."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

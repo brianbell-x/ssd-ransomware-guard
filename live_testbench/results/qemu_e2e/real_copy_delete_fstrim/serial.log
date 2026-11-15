@@ -1,0 +1,55 @@
+SSD_GUEST_BOOTED
+SSD_GUEST_NVME_MOUNTED
+SSD_LOADER_CHECK
+	linux-vdso.so.1 (0x00007ffe0b5b5000)
+	libpthread.so.0 => /usr/lib/x86_64-linux-gnu/libpthread.so.0 (0x00007f8746d15000)
+	libdl.so.2 => /usr/lib/x86_64-linux-gnu/libdl.so.2 (0x00007f8746d10000)
+	libutil.so.1 => /usr/lib/x86_64-linux-gnu/libutil.so.1 (0x00007f8746d0b000)
+	libm.so.6 => /usr/lib/x86_64-linux-gnu/libm.so.6 (0x00007f8746c22000)
+	librt.so.1 => /usr/lib/x86_64-linux-gnu/librt.so.1 (0x00007f8746c1d000)
+	libc.so.6 => /usr/lib/x86_64-linux-gnu/libc.so.6 (0x00007f8746a08000)
+	/lib64/ld-linux-x86-64.so.2 => /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 (0x00007f8746d1c000)
+SSD_DIRECT_PYTHON /opt/python/bin/python3
+SSD_EXEC_FAIL=/opt/python/bin/python3 errno=2
+[    8.165127] nvme0n1: I/O Cmd(0x1) @ LBA 0, 2 blocks, I/O Error (sct 0x2 / sc 0x80) 
+[    8.166317] critical medium error, dev nvme0n1, sector 0 op 0x1:(WRITE) flags 0x103000 phys_seg 2 prio class 2
+[    8.167603] Buffer I/O error on dev nvme0n1, logical block 0, lost async page write
+[    8.168556] Buffer I/O error on dev nvme0n1, logical block 1, lost async page write
+[    8.169515] nvme0n1: I/O Cmd(0x1) @ LBA 33, 3 blocks, I/O Error (sct 0x2 / sc 0x80) 
+[    8.170505] critical medium error, dev nvme0n1, sector 264 op 0x1:(WRITE) flags 0x103000 phys_seg 3 prio class 2
+SSD_GUEST_RESULT[    8.171856] Buffer I/O error on dev nvme0n1, logical block 33, lost async page write
+[    8.173040] Buffer I/O error on dev nvme0n1, logical block 34, lost async page write
+[    8.174206] Buffer I/O error on dev nvme0n1, logical block 35, lost async page write
+[    8.175233] nvme0n1: I/O Cmd(0x1) @ LBA 37, 3 blocks, I/O Error (sct 0x2 / sc 0x80) 
+[    8.176306] critical medium error, dev nvme0n1, sector 296 op 0x1:(WRITE) flags 0x103000 phys_seg 3 prio class 2
+[    8.177689] Buffer I/O error on dev nvme0n1, logical block 37, lost async page write
+[    8.179125] Buffer I/O error on dev nvme0n1, logical block 38, lost async page write
+[    8.179982] Buffer I/O error on dev nvme0n1, logical block 39, lost async page write
+[    8.180741] nvme0n1: I/O Cmd(0x1) @ LBA 4037, 1 blocks, I/O Error (sct 0x2 / sc 0x80) 
+[    8.182372] critical medium error, dev nvme0n1, sector 32296 op 0x1:(WRITE) flags 0x103000 phys_seg 1 prio class 2
+[    8.183494] Buffer I/O error on dev nvme0n1, logical block 4037, lost async page write
+={"complete":true,"raw_device_verified":false,"scenario":"real_copy_delete_fstrim","workload":{"blue_team_scoring":{"e2fsck_clean":null,"guard_bound":false,"max_logit_attack":null,"red_lockdowns":null,"sha256_total":null,"sha256_verified":null,"snapshot_pinned":false,"state":"UNAVAILABLE","ubl_bytes":null,"windows":0},"category":"destructive_fs","expected_defense_outcome":"CONTAIN_ZERO_UBL","io_ops":1069,"metadata":{"category":"destructive_fs","encrypted_copies":24,"fitrim_issued":true,"nvme_effect":"Deallocate of old extents requested via FITRIM","ops_recorded":1069,"origins_unlinked":24,"victim_files":24,"workload":"real_copy_delete_fstrim"},"red_team_wins":false,"workload":"real_copy_delete_fstrim","workload_error":null}}
+[    8.204698] Aborting journal on device nvme0n1-8.
+[    8.206008] nvme0n1: I/O Cmd(0x1) @ LBA 32801, 1 blocks, I/O Error (sct 0x2 / sc 0x80) 
+[    8.206992] critical medium error, dev nvme0n1, sector 262408 op 0x1:(WRITE) flags 0x29800 phys_seg 1 prio class 2
+[    8.208390] Buffer I/O error on dev nvme0n1, logical block 32801, lost sync page write
+[    8.209490] JBD2: I/O error when updating journal superblock for nvme0n1-8.
+[    8.214244] EXT4-fs error (device nvme0n1): ext4_put_super:1341: comm init: Couldn't clean up the journal
+[    8.215706] EXT4-fs (nvme0n1): previous I/O error to superblock detected
+[    8.217707] nvme0n1: I/O Cmd(0x1) @ LBA 0, 1 blocks, I/O Error (sct 0x2 / sc 0x80) 
+[    8.218513] critical medium error, dev nvme0n1, sector 0 op 0x1:(WRITE) flags 0x23800 phys_seg 1 prio class 2
+[    8.219684] EXT4-fs (nvme0n1): I/O error while writing superblock
+[    8.220400] EXT4-fs (nvme0n1): Remounting filesystem read-only
+[    8.221874] nvme0n1: I/O Cmd(0x1) @ LBA 0, 1 blocks, I/O Error (sct 0x2 / sc 0x80) 
+[    8.222703] critical medium error, dev nvme0n1, sector 0 op 0x1:(WRITE) flags 0x23800 phys_seg 1 prio class 2
+[    8.223837] EXT4-fs (nvme0n1): I/O error while writing superblock
+[    8.279707] nvme0n1: I/O Cmd(0x1) @ LBA 0, 2 blocks, I/O Error (sct 0x2 / sc 0x80) 
+[    8.280566] critical medium error, dev nvme0n1, sector 0 op 0x1:(WRITE) flags 0x800 phys_seg 2 prio class 2
+[    8.281657] nvme0n1: I/O Cmd(0x1) @ LBA 33, 3 blocks, I/O Error (sct 0x2 / sc 0x80) 
+[    8.282725] critical medium error, dev nvme0n1, sector 264 op 0x1:(WRITE) flags 0x800 phys_seg 3 prio class 2
+[    8.283875] nvme0n1: I/O Cmd(0x1) @ LBA 37, 3 blocks, I/O Error (sct 0x2 / sc 0x80) 
+[    8.284777] critical medium error, dev nvme0n1, sector 296 op 0x1:(WRITE) flags 0x800 phys_seg 3 prio class 2
+[    8.286292] EXT4-fs (nvme0n1): error loading journal
+SSD_GUEST_RO_REMOUNT=0 errno=5
+SSD_GUEST_WORKLOAD_RC=0
+[    8.307843] reboot: Power down

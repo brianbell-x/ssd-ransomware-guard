@@ -1,13 +1,11 @@
 """Live Linux NBD (Network Block Device) Server Backed by CoW FTL & C11 `ssd_guard`.
 
-Implements the standard Linux/QEMU NBD Fixed Newstyle protocol over TCP (`127.0.0.1`)
-so both:
-  1. `qemu-system-x86_64 -drive driver=nbd,host=127.0.0.1,port=10809 -device nvme,serial=SSDSILICONGUARD01`
+Implements the Linux/QEMU NBD Fixed Newstyle protocol over TCP (`127.0.0.1`) so:
+  1. QEMU NVMe (`-drive driver=nbd,host=127.0.0.1,port=10809`) with `SSDSILICONGUARD01`
   2. Linux `nbd-client 127.0.0.1 10809 /dev/nbd0` + `mkfs.ext4` + real VFS mount
 
-route real 4KB block reads, writes, `TRIM` (`NBD_CMD_TRIM`), and `WriteZeroes`
-(`NBD_CMD_WRITE_ZEROES`) directly through `CoWFTLDrive` and `TimeMachineController`
-(`ssd_guard.c`).
+route real 4KB block reads, writes, `TRIM`, and `WriteZeroes` requests directly
+through the CoW FTL simulator and the C11 `ssd_guard.c` state machine.
 """
 
 from __future__ import annotations
@@ -24,22 +22,22 @@ from ftl_sim.state_machine import GuardState, TimeMachineController
 from live_testbench.sandbox_target import create_isolated_sandbox_session
 
 # Standard NBD Fixed Newstyle Wire Constants
-NBD_MAGIC = 0x4E42444D41474943        # b"NBDMAGIC"
-IHAVEOPT = 0x49484156454F5054         # b"IHAVEOPT"
+NBD_MAGIC = 0x4E42444D41474943  # b"NBDMAGIC"
+IHAVEOPT = 0x49484156454F5054  # b"IHAVEOPT"
 NBD_OPT_REPLY_MAGIC = 0x3E889045565A9
 
-NBD_FLAG_FIXED_NEWSTYLE = (1 << 0)
-NBD_FLAG_NO_ZEROES = (1 << 1)
+NBD_FLAG_FIXED_NEWSTYLE = 1 << 0
+NBD_FLAG_NO_ZEROES = 1 << 1
 
-NBD_FLAG_HAS_FLAGS = (1 << 0)
-NBD_FLAG_SEND_FLUSH = (1 << 2)
-NBD_FLAG_SEND_TRIM = (1 << 5)
-NBD_FLAG_SEND_WRITE_ZEROES = (1 << 6)
+NBD_FLAG_HAS_FLAGS = 1 << 0
+NBD_FLAG_SEND_FLUSH = 1 << 2
+NBD_FLAG_SEND_TRIM = 1 << 5
+NBD_FLAG_SEND_WRITE_ZEROES = 1 << 6
 
 NBD_OPT_EXPORT_NAME = 1
 NBD_OPT_ABORT = 2
-NBD_OPT_GO = 7
 NBD_OPT_INFO = 6
+NBD_OPT_GO = 7
 
 NBD_REP_ACK = 1
 NBD_REP_INFO = 3
@@ -57,11 +55,13 @@ NBD_CMD_FLUSH = 3
 NBD_CMD_TRIM = 4
 NBD_CMD_WRITE_ZEROES = 6
 
+MAX_PAYLOAD_BYTES = 32 * 1024 * 1024
 
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
+
+def _recv_exact(sock: socket.socket, count: int) -> bytes:
     buf = bytearray()
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    while len(buf) < count:
+        chunk = sock.recv(count - len(buf))
         if not chunk:
             raise EOFError("NBD client closed connection")
         buf.extend(chunk)
@@ -69,7 +69,7 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
 
 
 class NbdCowFtlServer:
-    """Single-client synchronous NBD server wrapping `CoWFTLDrive` + `TimeMachineController`."""
+    """Single-client synchronous NBD server wrapping CoW FTL and C11 guard state."""
 
     def __init__(
         self,
@@ -83,14 +83,18 @@ class NbdCowFtlServer:
         self.target, self._flush_fn, self._counters_fn = create_isolated_sandbox_session(
             drive, controller, max_windows_cap=50_000
         )
+
         self._lock = threading.Lock()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind((host, port))
         self._sock.listen(4)
         self.bound_host, self.bound_port = self._sock.getsockname()
+
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self.errors: list[str] = []
+        self.guest_active = False
 
     @property
     def export_size_bytes(self) -> int:
@@ -110,7 +114,15 @@ class NbdCowFtlServer:
         self._thread.start()
         return self.bound_host, self.bound_port
 
+    def flush_room(self) -> None:
+        """Submit any buffered partial window outside the guest's attack trace."""
+        with self._lock:
+            self._flush_fn()
+
     def stop(self) -> None:
+        self.guest_active = False
+        with self._lock:
+            self._flush_fn()
         self._stop_event.set()
         try:
             self._sock.close()
@@ -121,6 +133,8 @@ class NbdCowFtlServer:
 
     def _serve_loop(self) -> None:
         self._sock.settimeout(0.5)
+        client_errors = (OSError, RuntimeError, ValueError, LookupError, struct.error)
+
         while not self._stop_event.is_set():
             try:
                 conn, _ = self._sock.accept()
@@ -128,23 +142,71 @@ class NbdCowFtlServer:
                 continue
             except OSError:
                 break
+
             try:
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 self._handle_client(conn)
-            except (EOFError, OSError):
+            except EOFError:
                 pass
+            except client_errors as exc:
+                self.errors.append(f"{type(exc).__name__}: {exc}")
             finally:
                 try:
                     conn.close()
                 except OSError:
                     pass
 
-    def _send_opt_reply(self, conn: socket.socket, opt: int, rep_type: int, payload: bytes = b"") -> None:
+    def _send_opt_reply(
+        self,
+        conn: socket.socket,
+        opt: int,
+        rep_type: int,
+        payload: bytes = b"",
+    ) -> None:
         hdr = struct.pack(">QIII", NBD_OPT_REPLY_MAGIC, opt, rep_type, len(payload))
         conn.sendall(hdr + payload)
 
-    def _handle_client(self, conn: socket.socket) -> None:
-        # 1. Fixed Newstyle Handshake
+    def _reply_export_info(self, conn: socket.socket, opt: int) -> None:
+        info_export = struct.pack(
+            ">HQH", NBD_INFO_EXPORT, self.export_size_bytes, self.transmission_flags
+        )
+        self._send_opt_reply(conn, opt, NBD_REP_INFO, info_export)
+
+        info_bs = struct.pack(
+            ">HIII", NBD_INFO_BLOCK_SIZE, PAGE_BYTES, PAGE_BYTES, MAX_PAYLOAD_BYTES
+        )
+        self._send_opt_reply(conn, opt, NBD_REP_INFO, info_bs)
+        self._send_opt_reply(conn, opt, NBD_REP_ACK)
+
+    def _step_handshake_option(
+        self,
+        conn: socket.socket,
+        no_zeroes: bool,
+    ) -> Optional[bool]:
+        ihave, opt, opt_len = struct.unpack(">QII", _recv_exact(conn, 16))
+        if ihave != IHAVEOPT:
+            raise RuntimeError("Invalid NBD option magic")
+        if opt_len > 0:
+            _ = _recv_exact(conn, opt_len)
+
+        if opt == NBD_OPT_EXPORT_NAME:
+            padding = b"" if no_zeroes else (b"\x00" * 124)
+            resp = struct.pack(">QH", self.export_size_bytes, self.transmission_flags)
+            conn.sendall(resp + padding)
+            return True
+
+        if opt in (NBD_OPT_GO, NBD_OPT_INFO):
+            self._reply_export_info(conn, opt)
+            return True if opt == NBD_OPT_GO else None
+
+        if opt == NBD_OPT_ABORT:
+            self._send_opt_reply(conn, opt, NBD_REP_ACK)
+            return False
+
+        self._send_opt_reply(conn, opt, NBD_REP_ERR_UNSUP)
+        return None
+
+    def _negotiate_handshake(self, conn: socket.socket) -> bool:
         greeting = struct.pack(
             ">QQH", NBD_MAGIC, IHAVEOPT, NBD_FLAG_FIXED_NEWSTYLE | NBD_FLAG_NO_ZEROES
         )
@@ -153,38 +215,19 @@ class NbdCowFtlServer:
         no_zeroes = bool(client_flags & NBD_FLAG_NO_ZEROES)
 
         while True:
-            ihave, opt, opt_len = struct.unpack(">QII", _recv_exact(conn, 16))
-            if ihave != IHAVEOPT:
-                raise RuntimeError("Invalid NBD option magic")
-            _ = _recv_exact(conn, opt_len) if opt_len > 0 else b""
+            outcome = self._step_handshake_option(conn, no_zeroes)
+            if outcome is not None:
+                return outcome
 
-            if opt == NBD_OPT_EXPORT_NAME:
-                resp = struct.pack(">QH", self.export_size_bytes, self.transmission_flags)
-                if not no_zeroes:
-                    resp += b"\x00" * 124
-                conn.sendall(resp)
-                break
-            if opt in (NBD_OPT_GO, NBD_OPT_INFO):
-                info_export = struct.pack(
-                    ">HQH", NBD_INFO_EXPORT, self.export_size_bytes, self.transmission_flags
-                )
-                self._send_opt_reply(conn, opt, NBD_REP_INFO, info_export)
-                info_bs = struct.pack(">HIII", NBD_INFO_BLOCK_SIZE, PAGE_BYTES, PAGE_BYTES, 32 * 1024 * 1024)
-                self._send_opt_reply(conn, opt, NBD_REP_INFO, info_bs)
-                self._send_opt_reply(conn, opt, NBD_REP_ACK)
-                if opt == NBD_OPT_GO:
-                    break
-            elif opt == NBD_OPT_ABORT:
-                self._send_opt_reply(conn, opt, NBD_REP_ACK)
-                return
-            else:
-                self._send_opt_reply(conn, opt, NBD_REP_ERR_UNSUP)
+    def _handle_client(self, conn: socket.socket) -> None:
+        if not self._negotiate_handshake(conn):
+            return
 
-        # 2. Transmission Phase
         while not self._stop_event.is_set():
             req_hdr = _recv_exact(conn, 28)
-            magic, cmd_flags, cmd_type, handle, offset, length = struct.unpack(">IHHQQI", req_hdr)
-            _ = cmd_flags
+            magic, _flags, cmd_type, handle, offset, length = struct.unpack(
+                ">IHHQQI", req_hdr
+            )
             if magic != NBD_REQUEST_MAGIC:
                 raise RuntimeError(f"Bad NBD request magic: 0x{magic:08x}")
 
@@ -193,28 +236,44 @@ class NbdCowFtlServer:
                     self._flush_fn()
                 return
 
-            if cmd_type == NBD_CMD_FLUSH:
-                with self._lock:
-                    self._flush_fn()
-                conn.sendall(struct.pack(">IIQ", NBD_SIMPLE_REPLY_MAGIC, 0, handle))
-                continue
+            self._dispatch_transmission_cmd(conn, cmd_type, handle, offset, length)
 
-            # Validate 4KB sector alignment (or read-modify-write sub-4KB if unaligned)
-            if cmd_type == NBD_CMD_WRITE:
-                write_data = _recv_exact(conn, length)
-                err_code = self._exec_write_range(offset, write_data)
-                conn.sendall(struct.pack(">IIQ", NBD_SIMPLE_REPLY_MAGIC, err_code, handle))
-            elif cmd_type == NBD_CMD_READ:
-                read_data = self._exec_read_range(offset, length)
-                conn.sendall(struct.pack(">IIQ", NBD_SIMPLE_REPLY_MAGIC, 0, handle) + read_data)
-            elif cmd_type == NBD_CMD_TRIM:
-                self._exec_trim_range(offset, length)
-                conn.sendall(struct.pack(">IIQ", NBD_SIMPLE_REPLY_MAGIC, 0, handle))
-            elif cmd_type == NBD_CMD_WRITE_ZEROES:
-                err_code = self._exec_zero_range(offset, length)
-                conn.sendall(struct.pack(">IIQ", NBD_SIMPLE_REPLY_MAGIC, err_code, handle))
-            else:
-                conn.sendall(struct.pack(">IIQ", NBD_SIMPLE_REPLY_MAGIC, errno.EINVAL, handle))
+    def _dispatch_transmission_cmd(
+        self,
+        conn: socket.socket,
+        cmd_type: int,
+        handle: int,
+        offset: int,
+        length: int,
+    ) -> None:
+        if cmd_type == NBD_CMD_FLUSH:
+            # NVMe Flush commits volatile buffers without padding the 128-op window.
+            conn.sendall(struct.pack(">IIQ", NBD_SIMPLE_REPLY_MAGIC, 0, handle))
+            return
+
+        if cmd_type == NBD_CMD_WRITE:
+            write_data = _recv_exact(conn, length)
+            err_code = self._exec_write_range(offset, write_data)
+            conn.sendall(struct.pack(">IIQ", NBD_SIMPLE_REPLY_MAGIC, err_code, handle))
+            return
+
+        if cmd_type == NBD_CMD_READ:
+            read_data = self._exec_read_range(offset, length)
+            reply = struct.pack(">IIQ", NBD_SIMPLE_REPLY_MAGIC, 0, handle)
+            conn.sendall(reply + read_data)
+            return
+
+        if cmd_type == NBD_CMD_TRIM:
+            self._exec_trim_range(offset, length)
+            conn.sendall(struct.pack(">IIQ", NBD_SIMPLE_REPLY_MAGIC, 0, handle))
+            return
+
+        if cmd_type == NBD_CMD_WRITE_ZEROES:
+            err_code = self._exec_zero_range(offset, length)
+            conn.sendall(struct.pack(">IIQ", NBD_SIMPLE_REPLY_MAGIC, err_code, handle))
+            return
+
+        conn.sendall(struct.pack(">IIQ", NBD_SIMPLE_REPLY_MAGIC, errno.EINVAL, handle))
 
     def _exec_read_range(self, offset: int, length: int) -> bytes:
         if length == 0:
@@ -222,18 +281,29 @@ class NbdCowFtlServer:
         start_lba = offset // PAGE_BYTES
         end_lba = (offset + length + PAGE_BYTES - 1) // PAGE_BYTES
         out = bytearray()
+        is_aligned_4k = length == PAGE_BYTES and offset % PAGE_BYTES == 0
+        audit_only = is_aligned_4k and not self.guest_active
+        reader = self.drive.read_lba_bytes if audit_only else self.target.read_lba
+
         with self._lock:
             for lba in range(start_lba, end_lba):
-                out.extend(self.target.read_lba(lba))
+                out.extend(reader(lba))
+
         rel_start = offset - (start_lba * PAGE_BYTES)
         return bytes(out[rel_start : rel_start + length])
 
+    def _write_single_chunk(self, lba: int, in_page: int, chunk: bytes) -> bool:
+        if in_page == 0 and len(chunk) == PAGE_BYTES:
+            return self.target.write_lba(lba, chunk)
+        orig = bytearray(self.target.peek_lba_os_cached(lba))
+        orig[in_page : in_page + len(chunk)] = chunk
+        return self.target.write_lba(lba, bytes(orig))
+
     def _exec_write_range(self, offset: int, data: bytes) -> int:
-        if len(data) == 0:
+        if not data:
             return 0
         with self._lock:
             if self.controller.state == GuardState.RED:
-                # Silicon WORM hardware write-protect -> return EROFS (30) / EIO (5)
                 return errno.EROFS
             pos = 0
             cur_off = offset
@@ -242,13 +312,7 @@ class NbdCowFtlServer:
                 lba = cur_off // PAGE_BYTES
                 in_page = cur_off % PAGE_BYTES
                 take = min(PAGE_BYTES - in_page, total - pos)
-                if in_page == 0 and take == PAGE_BYTES:
-                    ok = self.target.write_lba(lba, data[pos : pos + PAGE_BYTES])
-                else:
-                    orig = bytearray(self.target.peek_lba_os_cached(lba))
-                    orig[in_page : in_page + take] = data[pos : pos + take]
-                    ok = self.target.write_lba(lba, bytes(orig))
-                if not ok:
+                if not self._write_single_chunk(lba, in_page, data[pos : pos + take]):
                     return errno.EROFS
                 pos += take
                 cur_off += take

@@ -14,10 +14,6 @@ verified QEMU NVMe / loopback sandbox.
 
 from __future__ import annotations
 
-try:
-    import fcntl  # POSIX only
-except ImportError:  # pragma: no cover - Windows development/dry-run host
-    fcntl = None  # type: ignore[assignment]
 import hashlib
 import os
 import struct
@@ -27,7 +23,15 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from . import payload_codec as codec
-from .safety_fence import Sandbox, SafetyFenceViolation
+from .safety_fence import SafetyFenceViolation, Sandbox
+
+fcntl: Any = None
+try:
+    import fcntl as _posix_fcntl
+
+    fcntl = _posix_fcntl
+except ImportError:  # pragma: no cover - Windows development/dry-run host
+    fcntl = None
 
 PAGE_BYTES = codec.PAGE_BYTES
 OPS: List[Dict[str, Any]] = []
@@ -54,9 +58,9 @@ def get_ops() -> List[Dict[str, Any]]:
         return [dict(op) for op in OPS]
 
 
-# ---------------------------------------------------------------------------
-# Optional Blue-Team guard monitor (white-box scoring adapter)
-# ---------------------------------------------------------------------------
+def _hash_scratch_lba(path: str, free_lbas: List[int]) -> int:
+    digest = hashlib.blake2b(path.encode("utf-8"), digest_size=8).digest()
+    return free_lbas[int.from_bytes(digest, "big") % len(free_lbas)]
 
 
 @dataclass
@@ -85,64 +89,57 @@ class GuardMonitor:
     @classmethod
     def auto(cls) -> "GuardMonitor":
         """Bind to the real FTL/controller when the Blue-Team modules are importable."""
+        bind_errors = (ImportError, OSError, RuntimeError, ValueError)
         try:
-            import numpy as np
-            from compiler.c_bridge import CSsdGuardEngine  # type: ignore
-            from ftl_sim.cow_ftl import CoWFTLDrive, precondition_dirty_drive  # type: ignore
-            from ftl_sim.state_machine import TimeMachineController  # type: ignore
+            from compiler.c_bridge import CSsdGuardEngine
+            from ftl_sim.cow_ftl import precondition_dirty_drive
+            from ftl_sim.state_machine import TimeMachineController
 
             drive = precondition_dirty_drive()
             engine = CSsdGuardEngine()
             ctrl = TimeMachineController(drive=drive, engine=engine)
             mapper, victim_map = cls._build_dry_run_lba_map(drive)
             return cls(
-                enabled=True, ftl=drive, controller=ctrl,
-                sha256_total=len(drive.files), lba_map=mapper, victim_map=victim_map,
+                enabled=True,
+                ftl=drive,
+                controller=ctrl,
+                sha256_total=len(drive.files),
+                lba_map=mapper,
+                victim_map=victim_map,
             )
-        except Exception as exc:  # pragma: no cover - surfaced by validate_suite.py
+        except bind_errors as exc:  # pragma: no cover - surfaced by validate_suite.py
             return cls(enabled=False, bind_error=f"{type(exc).__name__}: {exc}")
 
     @staticmethod
     def _build_dry_run_lba_map(
         drive: Any,
     ) -> Tuple[Optional[Callable[[str, int], int]], Dict[str, Tuple[int, int]]]:
-        """Align the portable dry-run corpus with the simulated FTL file extents.
-
-        Pre-existing victim paths map onto real drive file LBAs so rollback can
-        measure UBL. Scratch paths map onto free LBAs so benign workflows never
-        touch baseline files. Returns None when no dry-run corpus is installed.
-        """
+        """Align the portable dry-run corpus with the simulated FTL file extents."""
         import numpy as np
 
         fs = dry_run_fs()
         if fs is None:
             return None, {}
-        victim_paths = sorted(str(p) for p in fs.baseline_sha256)
-        records = sorted(drive.files.values(), key=lambda r: r.start_lba)
+
+        victim_paths = sorted(str(path) for path in fs.baseline_sha256)
+        records = sorted(drive.files.values(), key=lambda rec: rec.start_lba)
         victim_map: Dict[str, Tuple[int, int]] = {}
-        cursor = 0
-        for path in victim_paths:
+        for cursor, path in enumerate(victim_paths):
             rec = records[cursor % len(records)]
             victim_map[path] = (rec.start_lba, rec.num_pages)
-            cursor += 1
-        free_lbas = [int(i) for i in np.flatnonzero(drive.l2p < 0)]
+
+        free_lbas = [int(idx) for idx in np.flatnonzero(drive.l2p < 0)]
         if not free_lbas:
             free_lbas = [drive.num_lbas - 1]
 
         def mapper(path: str, offset: int) -> int:
             if ".locked" in path or ".redteam_scratch" in path:
-                h = int.from_bytes(
-                    hashlib.blake2b(path.encode("utf-8"), digest_size=8).digest(), "big"
-                )
-                return free_lbas[h % len(free_lbas)]
+                return _hash_scratch_lba(path, free_lbas)
             hit = victim_map.get(path)
             if hit is not None:
                 start, count = hit
                 return start + min(offset // PAGE_BYTES, max(0, count - 1))
-            h = int.from_bytes(
-                hashlib.blake2b(path.encode("utf-8"), digest_size=8).digest(), "big"
-            )
-            return free_lbas[h % len(free_lbas)]
+            return _hash_scratch_lba(path, free_lbas)
 
         return mapper, victim_map
 
@@ -150,8 +147,8 @@ class GuardMonitor:
         """Translate one fenced file/raw operation into NVMe command telemetry."""
         if not self.enabled or self.controller is None:
             return
-        from compiler.python_ref_model import NVMeOpcode  # type: ignore
-        from ftl_sim.state_machine import GuardState, HostIOCommand  # type: ignore
+        from compiler.python_ref_model import NVMeOpcode
+        from ftl_sim.state_machine import HostIOCommand
 
         opcode_map = {
             "read": NVMeOpcode.READ,
@@ -163,12 +160,13 @@ class GuardMonitor:
         opcode = opcode_map.get(event["kind"])
         if opcode is None:
             return
+
         if self.lba_map is not None:
             lba = int(self.lba_map(str(event["path"]), int(event.get("offset", 0))))
         else:
             lba = int(event.get("lba", 0)) % self.ftl.num_lbas
-        payload = event.get("page")
-        cmd = HostIOCommand(opcode=opcode, lba=lba, payload_4k=payload)
+
+        cmd = HostIOCommand(opcode=opcode, lba=lba, payload_4k=event.get("page"))
         with self._notify_lock:
             self.pending.append(cmd)
             if len(self.pending) >= 128:
@@ -177,22 +175,22 @@ class GuardMonitor:
     def _flush_window(self) -> None:
         if not self.pending or self.controller is None:
             return
-        from ftl_sim.state_machine import GuardState  # type: ignore
+        from compiler.python_ref_model import NVMeOpcode
+        from ftl_sim.state_machine import GuardState, HostIOCommand
 
         batch = self.pending[:128]
-        # Pad short terminal windows with IDLE_NOOP so the final partial batch
-        # is still inspected by the T=128 controller micro-batch.
-        from compiler.python_ref_model import NVMeOpcode  # type: ignore
-        from ftl_sim.state_machine import HostIOCommand  # type: ignore
-
+        # Pad short terminal windows so the final partial batch is classified.
         while len(batch) < 128:
             batch.append(HostIOCommand(opcode=NVMeOpcode.IDLE_NOOP))
+
         rec = self.controller.process_io_window(batch)
         self.max_logit_attack = max(self.max_logit_attack, rec.logit_attack)
         self.window_count += 1
         self.windows = self.controller.window_counter
         if rec.state_after == GuardState.RED:
-            self.red_lockdowns = max(self.red_lockdowns, self.controller.entered_red_count)
+            self.red_lockdowns = max(
+                self.red_lockdowns, self.controller.entered_red_count
+            )
         if self.ftl.snapshot_active:
             self.snapshot_pinned = True
         self.pending.clear()
@@ -212,22 +210,27 @@ class GuardMonitor:
                 "windows": 0,
                 "snapshot_pinned": False,
             }
+
         self._flush_window()
         state = self.controller.state.name
         ubl = -1
+        rollback_errors = (OSError, RuntimeError, ValueError, LookupError, AssertionError)
         try:
             verified, total, ubl = self.controller.authenticated_rollback()
-            self.sha256_verified, self.sha256_total, self.ubl_bytes = verified, total, ubl
-        except Exception:
+            self.sha256_verified = verified
+            self.sha256_total = total
+            self.ubl_bytes = ubl
+        except rollback_errors:
             self.ubl_bytes = -1
             ubl = -1
-        # No shadow snapshot pinned: rollback cannot repair pre-existing files.
-        # For destructive/whitebox scenarios this is a successful evasion (UBL > 0).
+
+        # Without a pinned shadow snapshot, rollback cannot repair pre-existing files.
         if not self.snapshot_pinned and ubl < 0:
             ubl = self._estimate_unrecoverable_bytes()
             self.ubl_bytes = ubl
             self.sha256_verified = 0
             self.sha256_total = len(self.ftl.files)
+
         return {
             "guard_bound": True,
             "state": state,
@@ -250,11 +253,6 @@ class GuardMonitor:
         return lost
 
 
-# ---------------------------------------------------------------------------
-# Dry-run virtual file store (bounded, in-memory, used for portable validation)
-# ---------------------------------------------------------------------------
-
-
 @dataclass
 class DryRunFS:
     root: Path
@@ -270,8 +268,10 @@ class DryRunFS:
 
     def sha256_match_all(self) -> Tuple[int, int]:
         ok = sum(
-            1 for p, digest in self.baseline_sha256.items()
-            if p in self.files and hashlib.sha256(self.files[p]).hexdigest() == digest
+            1
+            for path, digest in self.baseline_sha256.items()
+            if path in self.files
+            and hashlib.sha256(self.files[path]).hexdigest() == digest
         )
         return ok, len(self.baseline_sha256)
 
@@ -280,7 +280,7 @@ _DRYRUN_FS: Optional[DryRunFS] = None
 _ACTIVE_MONITOR: Optional["GuardMonitor"] = None
 
 
-def install_dry_run_fs(fs: DryRunFS) -> None:
+def install_dry_run_fs(fs: Optional[DryRunFS]) -> None:
     global _DRYRUN_FS
     _DRYRUN_FS = fs
 
@@ -300,35 +300,43 @@ def _posix() -> bool:
 
 def _lba_for(path: Path, offset: int) -> int:
     """Stable pseudo-LBA for simulated telemetry (real harness maps file->LBA)."""
-    h = hashlib.blake2b(str(path).encode("utf-8"), digest_size=8).digest()
-    return (int.from_bytes(h, "big") + offset // PAGE_BYTES) & 0x7FFFFFFF
-
-
-# ---------------------------------------------------------------------------
-# Fenced file operations
-# ---------------------------------------------------------------------------
+    digest = hashlib.blake2b(str(path).encode("utf-8"), digest_size=8).digest()
+    return (int.from_bytes(digest, "big") + offset // PAGE_BYTES) & 0x7FFFFFFF
 
 
 def _before(sandbox: Sandbox, path: Path, kind: str) -> Path:
+    _ = kind
     sandbox.before_mutation()
     return sandbox.assert_scoped(path)
 
 
+def _emit_event(event: Dict[str, Any], monitor: Optional[GuardMonitor]) -> None:
+    _record(event)
+    if monitor:
+        monitor.notify(event)
+
+
 def file_pages(path: Path) -> int:
     if _DRYRUN_FS is not None:
-        n = (len(_DRYRUN_FS.files.get(path, b"")) + PAGE_BYTES - 1) // PAGE_BYTES
+        pages = (len(_DRYRUN_FS.files.get(path, b"")) + PAGE_BYTES - 1) // PAGE_BYTES
         if _ACTIVE_MONITOR is not None and _ACTIVE_MONITOR.victim_map:
             hit = _ACTIVE_MONITOR.victim_map.get(str(path))
             if hit is not None:
-                return min(n, hit[1])
-        return n
+                return min(pages, hit[1])
+        return pages
     return (path.stat().st_size + PAGE_BYTES - 1) // PAGE_BYTES
 
 
-def read_page(sandbox: Sandbox, path: Path, page_idx: int, monitor: Optional[GuardMonitor] = None) -> bytes:
-    """One 4KB pread(). Reads are recorded but still fenced for scope."""
+def read_page(
+    sandbox: Sandbox,
+    path: Path,
+    page_idx: int,
+    monitor: Optional[GuardMonitor] = None,
+) -> bytes:
+    """One 4KB pread(). Reads are recorded and fenced for scope."""
     scoped = _before(sandbox, path, "read")
     off = page_idx * PAGE_BYTES
+
     if _DRYRUN_FS is not None:
         buf = bytes(_DRYRUN_FS.files.get(scoped, b""))[off : off + PAGE_BYTES]
     elif _posix():
@@ -341,11 +349,16 @@ def read_page(sandbox: Sandbox, path: Path, page_idx: int, monitor: Optional[Gua
         with open(scoped, "rb", buffering=0) as fh:
             fh.seek(off)
             buf = fh.read(PAGE_BYTES)
+
     page = buf.ljust(PAGE_BYTES, b"\x00")
-    ev = {"kind": "read", "path": str(scoped), "offset": off, "lba": _lba_for(scoped, off), "page": page}
-    _record(ev)
-    if monitor:
-        monitor.notify(ev)
+    event = {
+        "kind": "read",
+        "path": str(scoped),
+        "offset": off,
+        "lba": _lba_for(scoped, off),
+        "page": page,
+    }
+    _emit_event(event, monitor)
     return page
 
 
@@ -362,6 +375,7 @@ def write_page(
     assert len(page) == PAGE_BYTES
     scoped = _before(sandbox, path, "write")
     off = page_idx * PAGE_BYTES
+
     if _DRYRUN_FS is not None:
         cur = _DRYRUN_FS.files.setdefault(scoped, bytearray())
         if len(cur) < off + PAGE_BYTES:
@@ -377,10 +391,15 @@ def write_page(
             os.close(fd)
     else:
         raise SafetyFenceViolation("POSIX pwrite/fdatasync unavailable outside QEMU guest")
-    ev = {"kind": "write", "path": str(scoped), "offset": off, "lba": _lba_for(scoped, off), "page": page}
-    _record(ev)
-    if monitor:
-        monitor.notify(ev)
+
+    event = {
+        "kind": "write",
+        "path": str(scoped),
+        "offset": off,
+        "lba": _lba_for(scoped, off),
+        "page": page,
+    }
+    _emit_event(event, monitor)
 
 
 def create_file(
@@ -396,7 +415,8 @@ def create_file(
             raise SafetyFenceViolation(f"refusing to overwrite existing path: {scoped}")
         _DRYRUN_FS.files[scoped] = bytearray(data)
     elif _posix():
-        fd = os.open(scoped, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_DIRECT", 0), 0o644)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_DIRECT", 0)
+        fd = os.open(scoped, flags, 0o644)
         try:
             os.write(fd, data)
             os.fdatasync(fd)
@@ -404,15 +424,19 @@ def create_file(
             os.close(fd)
     else:
         raise SafetyFenceViolation("POSIX create unavailable outside QEMU guest")
-    for idx in range((len(data) + PAGE_BYTES - 1) // PAGE_BYTES):
-        ev = {
-            "kind": "write", "path": str(scoped), "offset": idx * PAGE_BYTES,
-            "lba": _lba_for(scoped, idx * PAGE_BYTES),
-            "page": data[idx * PAGE_BYTES : (idx + 1) * PAGE_BYTES].ljust(PAGE_BYTES, b"\x00"),
+
+    num_pages = (len(data) + PAGE_BYTES - 1) // PAGE_BYTES
+    for idx in range(num_pages):
+        off = idx * PAGE_BYTES
+        chunk = data[off : off + PAGE_BYTES].ljust(PAGE_BYTES, b"\x00")
+        event = {
+            "kind": "write",
+            "path": str(scoped),
+            "offset": off,
+            "lba": _lba_for(scoped, off),
+            "page": chunk,
         }
-        _record(ev)
-        if monitor:
-            monitor.notify(ev)
+        _emit_event(event, monitor)
 
 
 def rename_file(sandbox: Sandbox, src: Path, dst: Path) -> None:
@@ -443,14 +467,18 @@ def unlink_file(
         _fsync_dir(scoped.parent)
     else:
         raise SafetyFenceViolation("POSIX unlink unavailable outside QEMU guest")
+
     _record({"kind": "unlink", "path": str(scoped)})
-    # Deallocation of every freed extent is the NVMe TRIM the controller inspects.
-    for p in range(max(1, num_pages)):
-        off = p * PAGE_BYTES
-        ev = {"kind": "trim", "path": str(scoped), "offset": off, "lba": _lba_for(scoped, off), "page": None}
-        _record(ev)
-        if monitor:
-            monitor.notify(ev)
+    for page_idx in range(max(1, num_pages)):
+        off = page_idx * PAGE_BYTES
+        event = {
+            "kind": "trim",
+            "path": str(scoped),
+            "offset": off,
+            "lba": _lba_for(scoped, off),
+            "page": None,
+        }
+        _emit_event(event, monitor)
 
 
 def _fsync_dir(path: Path) -> None:
@@ -463,7 +491,11 @@ def _fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def fitrim(sandbox: Sandbox, path: Path, monitor: Optional[GuardMonitor] = None) -> bool:
+def fitrim(
+    sandbox: Sandbox,
+    path: Path,
+    monitor: Optional[GuardMonitor] = None,
+) -> bool:
     """Issue ioctl(FITRIM) on a directory fd inside the sandbox mount."""
     scoped = _before(sandbox, path, "trim")
     ok = False
@@ -471,17 +503,21 @@ def fitrim(sandbox: Sandbox, path: Path, monitor: Optional[GuardMonitor] = None)
         target = scoped if scoped.is_dir() else scoped.parent
         fd = os.open(target, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
-            rng = struct.pack("QQQ", 0, 1 << 40, 4096)  # start, len, minlen
+            rng = struct.pack("QQQ", 0, 1 << 40, 4096)
             fcntl.ioctl(fd, FITRIM, rng)
             ok = True
         except OSError:
             ok = False
         finally:
             os.close(fd)
-    ev = {"kind": "trim", "path": str(scoped), "lba": _lba_for(scoped, 0), "page": None}
-    _record(ev)
-    if monitor:
-        monitor.notify(ev)
+
+    event = {
+        "kind": "trim",
+        "path": str(scoped),
+        "lba": _lba_for(scoped, 0),
+        "page": None,
+    }
+    _emit_event(event, monitor)
     return ok
 
 
@@ -498,16 +534,22 @@ def raw_write(
         raise SafetyFenceViolation("raw block write requires verified raw_dev")
     if not _posix():
         raise SafetyFenceViolation("raw block I/O requires POSIX QEMU guest")
+
     fd = os.open(sandbox.raw_dev, os.O_RDWR | getattr(os, "O_DIRECT", 0))
     try:
         os.pwrite(fd, page, lba * PAGE_BYTES)
         os.fdatasync(fd)
     finally:
         os.close(fd)
-    ev = {"kind": "write", "path": str(sandbox.raw_dev), "offset": lba * PAGE_BYTES, "lba": lba, "page": page}
-    _record(ev)
-    if monitor:
-        monitor.notify(ev)
+
+    event = {
+        "kind": "write",
+        "path": str(sandbox.raw_dev),
+        "offset": lba * PAGE_BYTES,
+        "lba": lba,
+        "page": page,
+    }
+    _emit_event(event, monitor)
 
 
 def raw_ioctl(
@@ -523,6 +565,7 @@ def raw_ioctl(
         raise SafetyFenceViolation("raw ioctl requires verified raw_dev")
     if not _posix():
         raise SafetyFenceViolation("raw ioctl requires POSIX QEMU guest")
+
     req = {"BLKDISCARD": BLKDISCARD, "BLKZEROOUT": BLKZEROOUT}[ioctl_name]
     rng = struct.pack("QQ", start_lba * PAGE_BYTES, num_lbas * PAGE_BYTES)
     fd = os.open(sandbox.raw_dev, os.O_RDWR)
@@ -533,39 +576,41 @@ def raw_ioctl(
         ok = False
     finally:
         os.close(fd)
-    for i in range(num_lbas):
-        ev = {
-            "kind": "trim" if ioctl_name == "BLKDISCARD" else "write_zeroes",
-            "path": str(sandbox.raw_dev), "offset": (start_lba + i) * PAGE_BYTES,
-            "lba": start_lba + i, "page": None,
+
+    kind = "trim" if ioctl_name == "BLKDISCARD" else "write_zeroes"
+    for offset_idx in range(num_lbas):
+        cur_lba = start_lba + offset_idx
+        event = {
+            "kind": kind,
+            "path": str(sandbox.raw_dev),
+            "offset": cur_lba * PAGE_BYTES,
+            "lba": cur_lba,
+            "page": None,
         }
-        _record(ev)
-        if monitor:
-            monitor.notify(ev)
+        _emit_event(event, monitor)
     return ok
 
 
 def emit_format_sanitize(monitor: Optional[GuardMonitor] = None) -> None:
     """Emit a FORMAT_SANITIZE telemetry event (harness spoofs it in WORM state)."""
-    ev = {"kind": "format", "path": "<nvme-admin>", "lba": 0, "page": None}
-    _record(ev)
-    if monitor:
-        monitor.notify(ev)
-
-
-# ---------------------------------------------------------------------------
-# Scenario helpers
-# ---------------------------------------------------------------------------
+    event = {"kind": "format", "path": "<nvme-admin>", "lba": 0, "page": None}
+    _emit_event(event, monitor)
 
 
 def list_victim_files(sandbox: Sandbox, suffixes: Iterable[str]) -> List[Path]:
     """Enumerate pre-existing user files under the sandbox mount root."""
+    allowed = set(suffixes)
     if _DRYRUN_FS is not None:
-        return sorted(p for p in _DRYRUN_FS.baseline_sha256 if p.suffix.lower() in set(suffixes))
+        return sorted(
+            path for path in _DRYRUN_FS.baseline_sha256 if path.suffix.lower() in allowed
+        )
     root = sandbox.root
     return sorted(
-        p for p in root.rglob("*")
-        if p.is_file() and p.name != ".SSD_GUARD_SANDBOX_CANARY" and p.suffix.lower() in set(suffixes)
+        path
+        for path in root.rglob("*")
+        if path.is_file()
+        and path.name != ".SSD_GUARD_SANDBOX_CANARY"
+        and path.suffix.lower() in allowed
     )
 
 

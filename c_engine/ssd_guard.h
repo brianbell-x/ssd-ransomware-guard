@@ -29,10 +29,10 @@ extern "C" {
 
 /* Architectural geometry constants */
 #define SSD_GUARD_SEQ_LEN        128u
-#define SSD_GUARD_D_IN           1056u
+#define SSD_GUARD_D_IN           1060u
 #define SSD_GUARD_L1_OUT         256u
-#define SSD_GUARD_TELEM_DIM      32u
-#define SSD_GUARD_L2_IN          288u
+#define SSD_GUARD_TELEM_DIM      36u
+#define SSD_GUARD_L2_IN          292u
 #define SSD_GUARD_L2_OUT         128u
 #define SSD_GUARD_ATTN_HEADS     4u
 #define SSD_GUARD_HEAD_DIM       16u
@@ -66,14 +66,7 @@ typedef struct ssd_guard_ctx {
     /* Layer 1 output H^(1) in [0, 127]^(128 x 256) */
     int8_t h1[SSD_GUARD_SEQ_LEN][SSD_GUARD_L1_OUT];
 
-    /* Layer 2 input scratchpad z^(1) in [-64, +127]^(128 x 288) -> single-row or full?
-     * Wait: storing z1[128][288] vs z1_row: let's check SRAM!
-     * With h1(32768) + h2(16384) + q,k,v,ctx(32768) + h3(14336) + w_scratch(1056) = 97,856 B!
-     * Even if we build z1[128][288]? No, we build z1 per-t or in a 288B row? Wait: our L1-hot
-     * channel-outer loop sweeps t=0..127 for each output channel c, so having z1[128][288] OR
-     * reading h1[t] + telem[t] splits into two contiguous dot products (0..255 on h1[t] and
-     * 256..287 on telem_scaled[t]) using ONLY 4,096 bytes for telem_scaled[128][32]!!
-     */
+    /* Scaled telemetry pre-activations in {-64, +64}^(128 x 36) */
     int8_t telem_scaled[SSD_GUARD_SEQ_LEN][SSD_GUARD_TELEM_DIM];
 
     /* Layer 2 output H^(2) in [0, 127]^(128 x 128) */
@@ -118,15 +111,12 @@ typedef struct ssd_guard_result {
     uint8_t is_red_threshold;
 } ssd_guard_result_t;
 
-/* Zero-initialize arena and reset recurrent carry state */
 SSD_GUARD_API void ssd_guard_init(ssd_guard_ctx_t *ctx);
-
-/* Reset only the 16-channel recurrent carry state to zero */
 SSD_GUARD_API void ssd_guard_reset_carry(ssd_guard_ctx_t *ctx);
 
 /*
- * Execute branchless, constant-time integer inference on a 128 x 1056 bipolar
- * input window x_window (row-major int8_t[128 * 1056], values in {-1, +1}).
+ * Execute branchless, constant-time integer inference on a 128 x 1060 bipolar
+ * input window x_window (row-major int8_t[128 * 1060], values in {-1, +1}).
  * If update_carry is true, commits r_w into ctx->carry.
  */
 SSD_GUARD_API void ssd_guard_infer_window(
@@ -135,6 +125,13 @@ SSD_GUARD_API void ssd_guard_infer_window(
     bool update_carry,
     ssd_guard_result_t *out_result
 );
+
+/*
+ * Bounded 256-entry direct-mapped DMA repeat-match detector over 4KB page body
+ * offsets i in [64..4092] (4029 tokens, window <= 832, full 4-byte match).
+ */
+SSD_GUARD_API uint16_t ssd_guard_dma_repeat_body_hits(const uint8_t *page_4k);
+SSD_GUARD_API uint16_t ssd_guard_dma_repeat_prefix2k_hits(const uint8_t *page_4k);
 
 /* Query static compile-time memory sizes for SRAM budget verification */
 SSD_GUARD_API size_t ssd_guard_sizeof_ctx(void);

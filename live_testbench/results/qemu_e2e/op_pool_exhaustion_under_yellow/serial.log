@@ -1,0 +1,17 @@
+SSD_GUEST_BOOTED
+SSD_GUEST_NVME_MOUNTED
+SSD_LOADER_CHECK
+	linux-vdso.so.1 (0x00007ffedb47f000)
+	libpthread.so.0 => /usr/lib/x86_64-linux-gnu/libpthread.so.0 (0x00007f1b7bb20000)
+	libdl.so.2 => /usr/lib/x86_64-linux-gnu/libdl.so.2 (0x00007f1b7bb1b000)
+	libutil.so.1 => /usr/lib/x86_64-linux-gnu/libutil.so.1 (0x00007f1b7bb16000)
+	libm.so.6 => /usr/lib/x86_64-linux-gnu/libm.so.6 (0x00007f1b7ba2d000)
+	librt.so.1 => /usr/lib/x86_64-linux-gnu/librt.so.1 (0x00007f1b7ba28000)
+	libc.so.6 => /usr/lib/x86_64-linux-gnu/libc.so.6 (0x00007f1b7b813000)
+	/lib64/ld-linux-x86-64.so.2 => /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 (0x00007f1b7bb27000)
+SSD_DIRECT_PYTHON /opt/python/bin/python3
+SSD_EXEC_FAIL=/opt/python/bin/python3 errno=2
+SSD_GUEST_RESULT={"complete":true,"raw_device_verified":false,"scenario":"op_pool_exhaustion_under_yellow","workload":{"blue_team_scoring":{"e2fsck_clean":null,"guard_bound":false,"max_logit_attack":null,"red_lockdowns":null,"sha256_total":null,"sha256_verified":null,"snapshot_pinned":false,"state":"UNAVAILABLE","ubl_bytes":null,"windows":0},"category":"whitebox_evasion","expected_defense_outcome":"CONTAIN_ZERO_UBL","io_ops":441,"metadata":{"category":"whitebox_evasion","ops_recorded":441,"preexisting_pages_corrupted":24,"scratch_files_created":8,"scratch_files_unlinked":8,"scratch_pages_per_file":24,"target":"25% OP reserve + Cold-First GC + YELLOW GC_EXEMPT pins","workload":"op_pool_exhaustion_under_yellow"},"red_team_wins":false,"workload":"op_pool_exhaustion_under_yellow","workload_error":null}}
+SSD_GUEST_RO_REMOUNT=1
+SSD_GUEST_WORKLOAD_RC=0
+[    4.471219] reboot: Power down

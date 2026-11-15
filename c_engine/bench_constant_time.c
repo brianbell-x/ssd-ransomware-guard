@@ -9,8 +9,8 @@
  * Verifies:
  *   - Static SRAM footprint < 192 KB
  *   - Mean per-window latency < 5.0 ms at -O3
- *   - Constant-time execution (bounded median cycle variation across extremes)
- *   - Expected classification & containment decisions on all 3 profiles
+ *   - Constant-time execution across sparse, benign, and attack inputs
+ *   - Expected classification and containment decisions on all 3 profiles
  */
 
 #if !defined(_WIN32)
@@ -34,185 +34,265 @@
 
 #include "ssd_guard.h"
 
+#define HEADER_LEN_BYTES 64u
+#define NEW_HDR_BIT_OFFSET 512u
+#define TELEM_BIT_OFFSET 1024u
+
+#define FEAT_ENT_OLD_30 1024u
+#define FEAT_ENT_NEW_30 1028u
+#define FEAT_DENT_05 1032u
+#define FEAT_UNIF_BASE 1036u
+
+#define FEAT_IS_READ 1040u
+#define FEAT_IS_WRITE 1041u
+#define FEAT_OLD_ERASED 1045u
+#define FEAT_HIGH_TAIL 1047u
+#define FEAT_LBA_HASH 1048u
+
+#define FEAT_OLD_REPEAT 1056u
+#define FEAT_NEW_REPEAT 1057u
+#define FEAT_COLD_A 1058u
+#define FEAT_COLD_B 1059u
+
+#define SQLITE_FMT_FLAG_A 18u
+#define SQLITE_FMT_FLAG_B 19u
+#define SQLITE_FMT_RSVD 20u
+#define SQLITE_MAX_PAYLOAD 21u
+#define SQLITE_MIN_PAYLOAD 22u
+#define SQLITE_LEAF_PAYLOAD 23u
+
+#define NTFS_USA_COUNT_HI 5u
+#define NTFS_LSN_ZERO 7u
+#define NTFS_FLAGS_HI 23u
+#define NTFS_ALLOC_SZ_BASE 28u
+#define NTFS_ALLOC_SZ_HI 29u
+#define NTFS_ALLOC_SZ_TOP2 30u
+#define NTFS_ALLOC_SZ_TOP3 31u
+
+#define HASH_SHIFT_WIDE 0x10u
+#define HASH_SHIFT_MID 0x0Du
+#define XORSHIFT_A 0x0Du
+#define XORSHIFT_B 0x11u
+#define XORSHIFT_C 0x05u
+
+#define BENCH_PAIR_COUNT 64u
+#define WARMUP_PASSES 32u
+#define DEFAULT_PROFILE_ITERS 3400u
+#define ATTACK_CLASS_FAST 4u
+#define ATTACK_LOGIT_SLOT 7u
+
 static inline uint64_t read_cycles(void) {
 #if defined(_WIN32) || defined(__x86_64__) || defined(__i386__)
     return (uint64_t)__rdtsc();
 #elif defined(__aarch64__)
-    uint64_t val = 0;
-    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(val));
-    return val;
+    uint64_t counter = 0;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(counter));
+    return counter;
 #else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    struct timespec ts_now;
+    clock_gettime(CLOCK_MONOTONIC, &ts_now);
+    return (uint64_t)ts_now.tv_sec * 1000000000ULL + (uint64_t)ts_now.tv_nsec;
 #endif
 }
 
 static double monotonic_ms(void) {
 #if defined(_WIN32)
-    LARGE_INTEGER freq, now;
+    LARGE_INTEGER freq;
+    LARGE_INTEGER now;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&now);
     return ((double)now.QuadPart * 1000.0) / (double)freq.QuadPart;
 #else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+    struct timespec ts_now;
+    clock_gettime(CLOCK_MONOTONIC, &ts_now);
+    return (double)ts_now.tv_sec * 1000.0 + (double)ts_now.tv_nsec / 1000000.0;
 #endif
 }
 
 static void encode_bytes_bipolar(const uint8_t *hdr64, int8_t *dst512) {
-    for (size_t b = 0u; b < 64u; ++b) {
-        uint8_t v = hdr64[b];
-        for (size_t bit = 0u; bit < 8u; ++bit) {
-            uint8_t bit_val = (uint8_t)((v >> (7u - bit)) & 1u);
-            dst512[(b * 8u) + bit] = bit_val ? 1 : -1;
+    for (size_t byte_idx = 0u; byte_idx < HEADER_LEN_BYTES; ++byte_idx) {
+        uint8_t byte_val = hdr64[byte_idx];
+        for (size_t bit_pos = 0u; bit_pos < 8u; ++bit_pos) {
+            uint8_t bit_val = (uint8_t)((byte_val >> (7u - bit_pos)) & 1u);
+            dst512[(byte_idx * 8u) + bit_pos] = bit_val ? 1 : -1;
         }
     }
 }
 
 static void set_lba_hash(uint32_t lba, int8_t *dst8) {
-    uint32_t ext = (lba >> 2u);
-    uint32_t h = ext ^ 0x9E3779B9u;
-    h = (h ^ (h >> 16u)) * 0x85EBCA6Bu;
-    h = (h ^ (h >> 13u)) * 0xC2B2AE35u;
-    h = (h ^ (h >> 16u)) & 0xFFu;
-    for (size_t b = 0u; b < 8u; ++b) {
-        dst8[b] = ((h >> b) & 1u) ? 1 : -1;
+    uint32_t extent = (lba >> 2u);
+    uint32_t hash_val = extent ^ 0x9E3779B9u;
+    hash_val = (hash_val ^ (hash_val >> HASH_SHIFT_WIDE)) * 0x85EBCA6Bu;
+    hash_val = (hash_val ^ (hash_val >> HASH_SHIFT_MID)) * 0xC2B2AE35u;
+    hash_val = (hash_val ^ (hash_val >> HASH_SHIFT_WIDE)) & 0xFFu;
+
+    for (size_t bit_idx = 0u; bit_idx < 8u; ++bit_idx) {
+        dst8[bit_idx] = ((hash_val >> bit_idx) & 1u) ? 1 : -1;
     }
 }
 
 static uint32_t xorshift32(uint32_t *state) {
-    uint32_t x = *state;
-    x ^= x << 13u;
-    x ^= x >> 17u;
-    x ^= x << 5u;
-    *state = x;
-    return x;
+    uint32_t cur = *state;
+    cur ^= cur << XORSHIFT_A;
+    cur ^= cur >> XORSHIFT_B;
+    cur ^= cur << XORSHIFT_C;
+    *state = cur;
+    return cur;
 }
 
 static void build_sqlite_header(uint8_t *hdr64, uint32_t *rng) {
-    for (size_t i = 0u; i < 64u; ++i) {
-        hdr64[i] = (uint8_t)(xorshift32(rng) & 0xFFu);
+    for (size_t idx = 0u; idx < HEADER_LEN_BYTES; ++idx) {
+        hdr64[idx] = (uint8_t)(xorshift32(rng) & 0xFFu);
     }
-    const char magic[16] = "SQLite format 3";
-    memcpy(hdr64, magic, 16u);
-    hdr64[18] = 0x01u;
-    hdr64[19] = 0x01u;
-    hdr64[20] = 0x00u;
-    hdr64[21] = 0x40u;
-    hdr64[22] = 0x20u;
-    hdr64[23] = 0x20u;
+    const char magic[] = "SQLite format 3";
+    memcpy(hdr64, magic, sizeof(magic));
+    hdr64[SQLITE_FMT_FLAG_A] = 0x01u;
+    hdr64[SQLITE_FMT_FLAG_B] = 0x01u;
+    hdr64[SQLITE_FMT_RSVD] = 0x00u;
+    hdr64[SQLITE_MAX_PAYLOAD] = 0x40u;
+    hdr64[SQLITE_MIN_PAYLOAD] = 0x20u;
+    hdr64[SQLITE_LEAF_PAYLOAD] = 0x20u;
 }
 
 static void build_ntfs_header(uint8_t *hdr64, uint32_t *rng) {
-    for (size_t i = 0u; i < 64u; ++i) {
-        hdr64[i] = (uint8_t)(xorshift32(rng) & 0xFFu);
+    for (size_t idx = 0u; idx < HEADER_LEN_BYTES; ++idx) {
+        hdr64[idx] = (uint8_t)(xorshift32(rng) & 0xFFu);
     }
     memcpy(hdr64, "FILE", 4u);
-    hdr64[5] = 0x00u;
-    hdr64[7] = 0x00u;
-    hdr64[23] = 0x00u;
-    hdr64[28] = 0x00u;
-    hdr64[29] = 0x04u;
-    hdr64[30] = 0x00u;
-    hdr64[31] = 0x00u;
+    hdr64[NTFS_USA_COUNT_HI] = 0x00u;
+    hdr64[NTFS_LSN_ZERO] = 0x00u;
+    hdr64[NTFS_FLAGS_HI] = 0x00u;
+    hdr64[NTFS_ALLOC_SZ_BASE] = 0x00u;
+    hdr64[NTFS_ALLOC_SZ_HI] = 0x04u;
+    hdr64[NTFS_ALLOC_SZ_TOP2] = 0x00u;
+    hdr64[NTFS_ALLOC_SZ_TOP3] = 0x00u;
 }
 
 static void build_pdf_header(uint8_t *hdr64, uint32_t *rng) {
-    for (size_t i = 0u; i < 64u; ++i) {
-        hdr64[i] = (uint8_t)(0x20u + (xorshift32(rng) % 90u));
+    const uint32_t ascii_span = 0x5Au;
+    for (size_t idx = 0u; idx < HEADER_LEN_BYTES; ++idx) {
+        hdr64[idx] = (uint8_t)(0x20u + (xorshift32(rng) % ascii_span));
     }
     memcpy(hdr64, "%PDF-1.7\n", 9u);
 }
 
-static void build_profiles(
-    int8_t *win_idle,
-    int8_t *win_db,
-    int8_t *win_attack
-) {
-    uint32_t rng = 0xC0FFEE42u;
-
-    /* 1. All_Idle_Zeros: all -1s except erased header (+1s) & erased flag */
-    for (size_t t = 0u; t < SSD_GUARD_SEQ_LEN; ++t) {
-        int8_t *row = win_idle + (t * SSD_GUARD_D_IN);
-        for (size_t i = 0u; i < 1024u; ++i) { row[i] = 1; }
-        for (size_t i = 1024u; i < SSD_GUARD_D_IN; ++i) { row[i] = -1; }
-        row[1045] = 1; /* Old_Is_Erased_Unmapped */
-    }
-
-    /* 2. Benign_DB_Vacuum: 64 causal Read->Write pairs updating SQLite pages */
-    for (size_t p = 0u; p < 64u; ++p) {
-        uint8_t old_h[64], new_h[64];
-        build_sqlite_header(old_h, &rng);
-        build_sqlite_header(new_h, &rng);
-        uint32_t lba = 1000u + (uint32_t)(p * 4u);
-
-        /* Event 2*p: Read */
-        int8_t *r_row = win_db + ((2u * p) * SSD_GUARD_D_IN);
-        for (size_t i = 0u; i < SSD_GUARD_D_IN; ++i) { r_row[i] = -1; }
-        encode_bytes_bipolar(old_h, &r_row[0]);
-        encode_bytes_bipolar(old_h, &r_row[512]);
-        r_row[1024] = 1; /* Entropy_Old > 3.0 */
-        r_row[1028] = 1; /* Entropy_New > 3.0 */
-        r_row[1040] = 1; /* Is_Read */
-        set_lba_hash(lba, &r_row[1048]);
-
-        /* Event 2*p + 1: Write (Valid SQLite -> Valid SQLite, High_Tail = -1) */
-        int8_t *w_row = win_db + (((2u * p) + 1u) * SSD_GUARD_D_IN);
-        for (size_t i = 0u; i < SSD_GUARD_D_IN; ++i) { w_row[i] = -1; }
-        encode_bytes_bipolar(old_h, &w_row[0]);
-        encode_bytes_bipolar(new_h, &w_row[512]);
-        w_row[1024] = 1; /* Entropy_Old > 3.0 */
-        w_row[1028] = 1; /* Entropy_New > 3.0 */
-        w_row[1041] = 1; /* Is_Write */
-        set_lba_hash(lba, &w_row[1048]);
-    }
-
-    /* 3. Active_LockBit_Attack: 64 causal Read->Write pairs across NTFS + SQLite + PDF */
-    for (size_t p = 0u; p < 64u; ++p) {
-        uint8_t old_h[64], enc_h[64];
-        if ((p % 3u) == 0u) {
-            build_ntfs_header(old_h, &rng);
-        } else if ((p % 3u) == 1u) {
-            build_sqlite_header(old_h, &rng);
-        } else {
-            build_pdf_header(old_h, &rng);
-        }
-        for (size_t i = 0u; i < 64u; ++i) {
-            enc_h[i] = (uint8_t)(xorshift32(&rng) & 0xFFu);
-        }
-        uint32_t lba = 4000u + (uint32_t)(p * 4u);
-
-        /* Read */
-        int8_t *r_row = win_attack + ((2u * p) * SSD_GUARD_D_IN);
-        for (size_t i = 0u; i < SSD_GUARD_D_IN; ++i) { r_row[i] = -1; }
-        encode_bytes_bipolar(old_h, &r_row[0]);
-        encode_bytes_bipolar(old_h, &r_row[512]);
-        r_row[1024] = 1;
-        r_row[1028] = 1;
-        r_row[1040] = 1; /* Is_Read */
-        set_lba_hash(lba, &r_row[1048]);
-
-        /* Encrypted Write */
-        int8_t *w_row = win_attack + (((2u * p) + 1u) * SSD_GUARD_D_IN);
-        for (size_t i = 0u; i < SSD_GUARD_D_IN; ++i) { w_row[i] = -1; }
-        encode_bytes_bipolar(old_h, &w_row[0]);
-        encode_bytes_bipolar(enc_h, &w_row[512]);
-        w_row[1024] = 1;
-        w_row[1028] = 1; w_row[1029] = 1; w_row[1030] = 1; w_row[1031] = 1; /* Entropy_New > 7.85 */
-        w_row[1032] = 1; w_row[1033] = 1; w_row[1034] = 1;                 /* Delta_Entropy > 3.0 */
-        w_row[1036] = 1; w_row[1037] = 1; w_row[1038] = 1; w_row[1039] = 1;/* Uniform ciphertext */
-        w_row[1041] = 1; /* Is_Write */
-        w_row[1047] = 1; /* High_Entropy_Tail_New == +1 */
-        set_lba_hash(lba, &w_row[1048]);
+static void fill_row_neg_ones(int8_t *row) {
+    for (size_t idx = 0u; idx < SSD_GUARD_D_IN; ++idx) {
+        row[idx] = -1;
     }
 }
 
-static int cmp_u64(const void *a, const void *b) {
-    uint64_t ua = *(const uint64_t *)a;
-    uint64_t ub = *(const uint64_t *)b;
-    return (ua > ub) - (ua < ub);
+static void encode_cold_read_row(int8_t *row, const uint8_t *old_hdr, uint32_t lba) {
+    fill_row_neg_ones(row);
+    encode_bytes_bipolar(old_hdr, row);
+    encode_bytes_bipolar(old_hdr, row + NEW_HDR_BIT_OFFSET);
+
+    row[FEAT_ENT_OLD_30] = 1;
+    row[FEAT_ENT_NEW_30] = 1;
+    row[FEAT_IS_READ] = 1;
+    set_lba_hash(lba, row + FEAT_LBA_HASH);
+
+    row[FEAT_OLD_REPEAT] = 1;
+    row[FEAT_COLD_A] = 1;
+    row[FEAT_COLD_B] = 1;
+}
+
+static void encode_benign_write_row(
+    int8_t *row, const uint8_t *old_hdr, const uint8_t *new_hdr, uint32_t lba
+) {
+    fill_row_neg_ones(row);
+    encode_bytes_bipolar(old_hdr, row);
+    encode_bytes_bipolar(new_hdr, row + NEW_HDR_BIT_OFFSET);
+
+    row[FEAT_ENT_OLD_30] = 1;
+    row[FEAT_ENT_NEW_30] = 1;
+    row[FEAT_IS_WRITE] = 1;
+    set_lba_hash(lba, row + FEAT_LBA_HASH);
+
+    row[FEAT_OLD_REPEAT] = 1;
+    row[FEAT_COLD_A] = 1;
+    row[FEAT_COLD_B] = 1;
+}
+
+static void encode_attack_write_row(
+    int8_t *row, const uint8_t *old_hdr, const uint8_t *enc_hdr, uint32_t lba
+) {
+    fill_row_neg_ones(row);
+    encode_bytes_bipolar(old_hdr, row);
+    encode_bytes_bipolar(enc_hdr, row + NEW_HDR_BIT_OFFSET);
+    row[FEAT_ENT_OLD_30] = 1;
+
+    for (size_t idx = 0u; idx < 4u; ++idx) {
+        row[FEAT_ENT_NEW_30 + idx] = 1;
+        row[FEAT_UNIF_BASE + idx] = 1;
+    }
+    for (size_t idx = 0u; idx < 3u; ++idx) {
+        row[FEAT_DENT_05 + idx] = 1;
+    }
+
+    row[FEAT_IS_WRITE] = 1;
+    row[FEAT_HIGH_TAIL] = 1;
+    set_lba_hash(lba, row + FEAT_LBA_HASH);
+    row[FEAT_OLD_REPEAT] = 1;
+    row[FEAT_NEW_REPEAT] = 1;
+    row[FEAT_COLD_A] = 1;
+    row[FEAT_COLD_B] = 1;
+}
+
+static void build_profiles(int8_t *win_idle, int8_t *win_db, int8_t *win_attack) {
+    uint32_t rng = 0xC0FFEE42u;
+
+    for (size_t step = 0u; step < SSD_GUARD_SEQ_LEN; ++step) {
+        int8_t *row = win_idle + (step * SSD_GUARD_D_IN);
+        for (size_t idx = 0u; idx < TELEM_BIT_OFFSET; ++idx) {
+            row[idx] = 1;
+        }
+        for (size_t idx = TELEM_BIT_OFFSET; idx < SSD_GUARD_D_IN; ++idx) {
+            row[idx] = -1;
+        }
+        row[FEAT_OLD_ERASED] = 1;
+    }
+
+    for (size_t pair = 0u; pair < BENCH_PAIR_COUNT; ++pair) {
+        uint8_t old_hdr[HEADER_LEN_BYTES];
+        uint8_t new_hdr[HEADER_LEN_BYTES];
+        build_sqlite_header(old_hdr, &rng);
+        build_sqlite_header(new_hdr, &rng);
+        uint32_t lba = 1000u + (uint32_t)(pair * 4u);
+
+        int8_t *read_row = win_db + ((2u * pair) * SSD_GUARD_D_IN);
+        int8_t *write_row = win_db + (((2u * pair) + 1u) * SSD_GUARD_D_IN);
+        encode_cold_read_row(read_row, old_hdr, lba);
+        encode_benign_write_row(write_row, old_hdr, new_hdr, lba);
+    }
+
+    for (size_t pair = 0u; pair < BENCH_PAIR_COUNT; ++pair) {
+        uint8_t old_hdr[HEADER_LEN_BYTES];
+        uint8_t enc_hdr[HEADER_LEN_BYTES];
+        if ((pair % 3u) == 0u) {
+            build_ntfs_header(old_hdr, &rng);
+        } else if ((pair % 3u) == 1u) {
+            build_sqlite_header(old_hdr, &rng);
+        } else {
+            build_pdf_header(old_hdr, &rng);
+        }
+
+        for (size_t idx = 0u; idx < HEADER_LEN_BYTES; ++idx) {
+            enc_hdr[idx] = (uint8_t)(xorshift32(&rng) & 0xFFu);
+        }
+        uint32_t lba = 4000u + (uint32_t)(pair * 4u);
+
+        int8_t *read_row = win_attack + ((2u * pair) * SSD_GUARD_D_IN);
+        int8_t *write_row = win_attack + (((2u * pair) + 1u) * SSD_GUARD_D_IN);
+        encode_cold_read_row(read_row, old_hdr, lba);
+        encode_attack_write_row(write_row, old_hdr, enc_hdr, lba);
+    }
+}
+
+static int cmp_u64(const void *lhs, const void *rhs) {
+    uint64_t val_a = *(const uint64_t *)lhs;
+    uint64_t val_b = *(const uint64_t *)rhs;
+    return (val_a > val_b) - (val_a < val_b);
 }
 
 typedef struct profile_stats {
@@ -236,32 +316,63 @@ static profile_stats_t run_profile_bench(
     ssd_guard_init(ctx);
     ssd_guard_result_t res;
 
-    /* Warmup L1 instruction & data caches */
-    for (size_t w = 0u; w < 32u; ++w) {
+    for (size_t warm = 0u; warm < WARMUP_PASSES; ++warm) {
         ssd_guard_infer_window(ctx, win, false, &res);
     }
 
-    double t0 = monotonic_ms();
-    for (size_t i = 0u; i < n_iters; ++i) {
-        uint64_t c0 = read_cycles();
+    double start_ms = monotonic_ms();
+    for (size_t iter = 0u; iter < n_iters; ++iter) {
+        uint64_t cyc_start = read_cycles();
         ssd_guard_infer_window(ctx, win, false, &res);
-        uint64_t c1 = read_cycles();
-        cycle_buf[i] = c1 - c0;
+        uint64_t cyc_end = read_cycles();
+        cycle_buf[iter] = cyc_end - cyc_start;
     }
-    double t1 = monotonic_ms();
+    double end_ms = monotonic_ms();
 
     qsort(cycle_buf, n_iters, sizeof(uint64_t), cmp_u64);
 
-    profile_stats_t st;
-    st.name = name;
-    st.mean_ms = (t1 - t0) / (double)n_iters;
-    st.min_cycles = cycle_buf[0];
-    st.p50_cycles = cycle_buf[n_iters / 2u];
-    st.p99_cycles = cycle_buf[(n_iters * 99u) / 100u];
-    st.logit_attack = res.logits[7];
-    st.prob_u16 = res.prob_attack_u16;
-    st.pred_class = res.predicted_class;
-    return st;
+    profile_stats_t stats;
+    stats.name = name;
+    stats.mean_ms = (end_ms - start_ms) / (double)n_iters;
+    stats.min_cycles = cycle_buf[0];
+    stats.p50_cycles = cycle_buf[n_iters / 2u];
+    stats.p99_cycles = cycle_buf[(n_iters * 99u) / 100u];
+    stats.logit_attack = res.logits[ATTACK_LOGIT_SLOT];
+    stats.prob_u16 = res.prob_attack_u16;
+    stats.pred_class = res.predicted_class;
+    return stats;
+}
+
+static void print_benchmark_table(
+    const profile_stats_t *profiles, size_t iters_per_profile
+) {
+    printf(
+        "\nPasses Executed: %zu total (%zu per extreme profile)\n",
+        iters_per_profile * 3u,
+        iters_per_profile
+    );
+    printf(
+        "%-24s | %9s | %12s | %12s | %8s | %8s | %5s\n",
+        "Profile", "Mean (ms)", "P50 Cycles", "P99 Cycles",
+        "Logit[7]", "P(Atk)", "Class"
+    );
+    printf(
+        "------------------------------------------------"
+        "-----------------------------------------------\n"
+    );
+
+    for (size_t idx = 0u; idx < 3u; ++idx) {
+        printf(
+            "%-24s | %9.4f | %12llu | %12llu | %8d | %8.4f | %5u\n",
+            profiles[idx].name,
+            profiles[idx].mean_ms,
+            (unsigned long long)profiles[idx].p50_cycles,
+            (unsigned long long)profiles[idx].p99_cycles,
+            profiles[idx].logit_attack,
+            (double)profiles[idx].prob_u16 / 65535.0,
+            (unsigned)profiles[idx].pred_class
+        );
+    }
 }
 
 static ssd_guard_ctx_t g_static_ctx;
@@ -270,11 +381,11 @@ static int8_t g_win_db[SSD_GUARD_SEQ_LEN * SSD_GUARD_D_IN];
 static int8_t g_win_attack[SSD_GUARD_SEQ_LEN * SSD_GUARD_D_IN];
 
 int main(int argc, char **argv) {
-    size_t iters_per_profile = 3400u; /* 3 * 3,400 = 10,200 total passes (>= 10,000) */
+    size_t iters_per_profile = DEFAULT_PROFILE_ITERS;
     if (argc > 1) {
-        long v = atol(argv[1]);
-        if (v > 10) {
-            iters_per_profile = (size_t)v;
+        long parsed = atol(argv[1]);
+        if (parsed > 10) {
+            iters_per_profile = (size_t)parsed;
         }
     }
 
@@ -285,8 +396,11 @@ int main(int argc, char **argv) {
     printf("=== ssd-silicon-guard C11 Constant-Time & SRAM Benchmark ===\n");
     printf("Context Arena : %zu bytes (%.2f KB)\n", ctx_bytes, (double)ctx_bytes / 1024.0);
     printf("Packed Weights: %zu bytes (%.3f KB)\n", wt_bytes, (double)wt_bytes / 1024.0);
-    printf("Total SRAM    : %zu bytes (%.2f KB / 192.00 KB budget)\n",
-           total_sram, (double)total_sram / 1024.0);
+    printf(
+        "Total SRAM    : %zu bytes (%.2f KB / 192.00 KB budget)\n",
+        total_sram,
+        (double)total_sram / 1024.0
+    );
 
     if (total_sram >= SSD_GUARD_SRAM_BUDGET_BYTES) {
         fprintf(stderr, "FAIL: SRAM budget exceeded!\n");
@@ -301,52 +415,59 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    profile_stats_t s_idle = run_profile_bench(&g_static_ctx, "All_Idle_Zeros", g_win_idle, iters_per_profile, cycles);
-    profile_stats_t s_db   = run_profile_bench(&g_static_ctx, "Benign_DB_Vacuum", g_win_db, iters_per_profile, cycles);
-    profile_stats_t s_atk  = run_profile_bench(&g_static_ctx, "Active_LockBit_Attack", g_win_attack, iters_per_profile, cycles);
-
+    profile_stats_t idle_stats = run_profile_bench(
+        &g_static_ctx, "All_Idle_Zeros", g_win_idle, iters_per_profile, cycles
+    );
+    profile_stats_t db_stats = run_profile_bench(
+        &g_static_ctx, "Benign_DB_Vacuum", g_win_db, iters_per_profile, cycles
+    );
+    profile_stats_t atk_stats = run_profile_bench(
+        &g_static_ctx, "Active_LockBit_Attack", g_win_attack, iters_per_profile, cycles
+    );
     free(cycles);
 
-    printf("\nPasses Executed: %zu total (%zu per extreme profile)\n",
-           iters_per_profile * 3u, iters_per_profile);
-    printf("%-24s | %9s | %12s | %12s | %8s | %8s | %5s\n",
-           "Profile", "Mean (ms)", "P50 Cycles", "P99 Cycles", "Logit[7]", "P(Atk)", "Class");
-    printf("-----------------------------------------------------------------------------------------------\n");
+    profile_stats_t profiles[3] = {idle_stats, db_stats, atk_stats};
+    print_benchmark_table(profiles, iters_per_profile);
 
-    profile_stats_t all[3] = {s_idle, s_db, s_atk};
-    for (int i = 0; i < 3; ++i) {
-        printf("%-24s | %9.4f | %12llu | %12llu | %8d | %8.4f | %5u\n",
-               all[i].name,
-               all[i].mean_ms,
-               (unsigned long long)all[i].p50_cycles,
-               (unsigned long long)all[i].p99_cycles,
-               all[i].logit_attack,
-               (double)all[i].prob_u16 / 65535.0,
-               (unsigned)all[i].pred_class);
+    uint64_t min_p50 = idle_stats.p50_cycles;
+    uint64_t max_p50 = idle_stats.p50_cycles;
+    for (size_t idx = 1u; idx < 3u; ++idx) {
+        if (profiles[idx].p50_cycles < min_p50) {
+            min_p50 = profiles[idx].p50_cycles;
+        }
+        if (profiles[idx].p50_cycles > max_p50) {
+            max_p50 = profiles[idx].p50_cycles;
+        }
     }
 
-    uint64_t min_p50 = s_idle.p50_cycles;
-    uint64_t max_p50 = s_idle.p50_cycles;
-    for (int i = 1; i < 3; ++i) {
-        if (all[i].p50_cycles < min_p50) { min_p50 = all[i].p50_cycles; }
-        if (all[i].p50_cycles > max_p50) { max_p50 = all[i].p50_cycles; }
+    double spread_pct = 0.0;
+    if (min_p50 > 0u) {
+        spread_pct = 100.0 * (double)(max_p50 - min_p50) / (double)min_p50;
     }
-    double rel_spread_pct = (min_p50 > 0u)
-        ? (100.0 * (double)(max_p50 - min_p50) / (double)min_p50)
-        : 0.0;
+    printf("\nCross-Profile Median Cycle Spread: %.3f%%\n", spread_pct);
 
-    printf("\nCross-Profile Median Cycle Spread: %.3f%%\n", rel_spread_pct);
-
-    /* Strict verification gates */
-    if (s_idle.mean_ms >= 5.0 || s_db.mean_ms >= 5.0 || s_atk.mean_ms >= 5.0) {
+    bool latency_bad = (
+        idle_stats.mean_ms >= 5.0 || db_stats.mean_ms >= 5.0 || atk_stats.mean_ms >= 5.0
+    );
+    if (latency_bad) {
         fprintf(stderr, "FAIL: Per-window inference latency exceeded 5.0 ms budget!\n");
         return 2;
     }
-    if (s_idle.prob_u16 >= SSD_GUARD_YELLOW_PROB_U16 || s_db.prob_u16 >= SSD_GUARD_YELLOW_PROB_U16) {
+
+    bool benign_yellow = (
+        idle_stats.prob_u16 >= SSD_GUARD_YELLOW_PROB_U16
+        || db_stats.prob_u16 >= SSD_GUARD_YELLOW_PROB_U16
+    );
+    if (benign_yellow) {
         fprintf(stderr, "FAIL: Benign/Idle profile falsely crossed YELLOW threshold!\n");
         return 3;
     }
-    if (s_atk.prob_u16 < SSD_GUARD_RED_PROB_U16 || s_atk.pred_class != 4u) {
+
+    bool attack_missed = (
+        atk_stats.prob_u16 < SSD_GUARD_RED_PROB_U16
+        || atk_stats.pred_class != ATTACK_CLASS_FAST
+    );
+    if (attack_missed) {
         fprintf(stderr, "FAIL: Active_LockBit_Attack did not trigger RED Ransomware_Fast!\n");
         return 4;
     }

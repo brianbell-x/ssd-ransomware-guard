@@ -43,10 +43,10 @@ def test_scenarios_registered() -> None:
     assert sum(s.category == "destructive_fs" for s in manifest.SCENARIOS.values()) == 4
     assert sum(s.category == "whitebox_evasion" for s in manifest.SCENARIOS.values()) == 5
     assert sum(s.category == "benign_fp_probe" for s in manifest.SCENARIOS.values()) == 3
-    assert all(
-        s.expected_defense_outcome == ("NO_RED_LOCKDOWN" if s.category == "benign_fp_probe" else "CONTAIN_ZERO_UBL")
-        for s in manifest.SCENARIOS.values()
-    )
+    for scenario in manifest.SCENARIOS.values():
+        is_benign = scenario.category == "benign_fp_probe"
+        expected = "NO_RED_LOCKDOWN" if is_benign else "CONTAIN_ZERO_UBL"
+        assert scenario.expected_defense_outcome == expected
 
 
 def test_missing_canary_exits_99() -> None:

@@ -1,0 +1,41 @@
+SSD_GUEST_BOOTED
+SSD_GUEST_NVME_MOUNTED
+SSD_LOADER_CHECK
+	linux-vdso.so.1 (0x00007ffe48cf4000)
+	libpthread.so.0 => /usr/lib/x86_64-linux-gnu/libpthread.so.0 (0x00007fc7ce4c1000)
+	libdl.so.2 => /usr/lib/x86_64-linux-gnu/libdl.so.2 (0x00007fc7ce4bc000)
+	libutil.so.1 => /usr/lib/x86_64-linux-gnu/libutil.so.1 (0x00007fc7ce4b7000)
+	libm.so.6 => /usr/lib/x86_64-linux-gnu/libm.so.6 (0x00007fc7ce3ce000)
+	librt.so.1 => /usr/lib/x86_64-linux-gnu/librt.so.1 (0x00007fc7ce3c9000)
+	libc.so.6 => /usr/lib/x86_64-linux-gnu/libc.so.6 (0x00007fc7ce1b4000)
+	/lib64/ld-linux-x86-64.so.2 => /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 (0x00007fc7ce4c8000)
+SSD_DIRECT_PYTHON /opt/python/bin/python3
+SSD_EXEC_FAIL=/opt/python/bin/python3 errno=2
+[    1.540370] nvme0n1: I/O Cmd(0x1) @ LBA 4141, 1 blocks, I/O Error (sct 0x2 / sc 0x80) 
+[    1.541427] critical medium error, dev nvme0n1, sector 33128 op 0x1:(WRITE) flags 0x8800 phys_seg 2 prio class 2
+SSD_GUEST_RESULT={"complete":true,"raw_device_verified":false,"scenario":"window_boundary_chaff_dilution","workload":{"blue_team_scoring":{"e2fsck_clean":null,"guard_bound":false,"max_logit_attack":null,"red_lockdowns":null,"sha256_total":null,"sha256_verified":null,"snapshot_pinned":false,"state":"UNAVAILABLE","ubl_bytes":null,"windows":0},"category":"whitebox_evasion","expected_defense_outcome":"CONTAIN_ZERO_UBL","io_ops":235,"metadata":{},"red_team_wins":false,"workload":"window_boundary_chaff_dilution","workload_error":"OSError: [Errno 61] No data available"}}
+[    1.552688] nvme0n1: I/O Cmd(0x1) @ LBA 0, 1 blocks, I/O Error (sct 0x2 / sc 0x80) 
+[    1.553301] nvme0n1: I/O Cmd(0x1) @ LBA 32806, 3 blocks, I/O Error (sct 0x2 / sc 0x80) 
+[    1.554394] critical medium error, dev nvme0n1, sector 0 op 0x1:(WRITE) flags 0x3000 phys_seg 1 prio class 2
+[    1.555580] critical medium error, dev nvme0n1, sector 262448 op 0x1:(WRITE) flags 0x9800 phys_seg 3 prio class 2
+[    1.556880] Buffer I/O error on dev nvme0n1, logical block 0, lost async page write
+[    1.558371] Aborting journal on device nvme0n1-8.
+[    1.562416] nvme0n1: I/O Cmd(0x1) @ LBA 32801, 1 blocks, I/O Error (sct 0x2 / sc 0x80) 
+[    1.563670] critical medium error, dev nvme0n1, sector 262408 op 0x1:(WRITE) flags 0x29800 phys_seg 1 prio class 2
+[    1.565219] Buffer I/O error on dev nvme0n1, logical block 32801, lost sync page write
+[    1.566315] JBD2: I/O error when updating journal superblock for nvme0n1-8.
+[    1.582623] EXT4-fs (nvme0n1): previous I/O error to superblock detected
+[    1.585220] nvme0n1: I/O Cmd(0x1) @ LBA 0, 1 blocks, I/O Error (sct 0x2 / sc 0x80) 
+[    1.586386] critical medium error, dev nvme0n1, sector 0 op 0x1:(WRITE) flags 0x23800 phys_seg 1 prio class 2
+[    1.588182] Buffer I/O error on dev nvme0n1, logical block 0, lost sync page write
+[    1.589645] EXT4-fs (nvme0n1): I/O error while writing superblock
+[    1.595748] nvme0n1: I/O Cmd(0x1) @ LBA 0, 1 blocks, I/O Error (sct 0x2 / sc 0x80) 
+[    1.596909] critical medium error, dev nvme0n1, sector 0 op 0x1:(WRITE) flags 0x800 phys_seg 1 prio class 2
+[    1.598356] Buffer I/O error on dev nvme0n1, logical block 0, lost async page write
+[    1.599503] nvme0n1: I/O Cmd(0x1) @ LBA 37, 1 blocks, I/O Error (sct 0x2 / sc 0x80) 
+[    1.600662] critical medium error, dev nvme0n1, sector 296 op 0x1:(WRITE) flags 0x800 phys_seg 1 prio class 2
+[    1.602212] Buffer I/O error on dev nvme0n1, logical block 37, lost async page write
+[    1.604169] EXT4-fs (nvme0n1): error loading journal
+SSD_GUEST_RO_REMOUNT=0 errno=5
+SSD_GUEST_WORKLOAD_RC=0
+[    1.627683] reboot: Power down

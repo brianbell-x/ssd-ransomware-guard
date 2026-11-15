@@ -1,0 +1,278 @@
+{
+  "blue_team_result": "DEFENSE_CONTAINED_ZERO_UBL",
+  "complete": true,
+  "controller_recovery_pending": false,
+  "e2fsck_clean": true,
+  "e2fsck_output": "Pass 1: Checking inodes, blocks, and sizes\nPass 2: Checking directory structure\nPass 3: Checking directory connectivity\nPass 4: Checking reference counts\nPass 5: Checking group summary information\n/var/tmp/ssd-guard-e2e/real_aes_ctr_fast_rmw-423pmpzs/post.ext4: 37/64000 files (0.0% non-contiguous), 8570/64000 blocks\ne2fsck 1.47.0 (5-Feb-2023)\n",
+  "e2fsck_rc": 0,
+  "execution_mode": "qemu_nvme_nbd_cowftl_ext4",
+  "files": [
+    {
+      "baseline_sha256": "c8f93f49e8b500ec67b99c91173c3574ba5f5ef7d4ef4ae53799d1f232ba7437",
+      "final_sha256": "c8f93f49e8b500ec67b99c91173c3574ba5f5ef7d4ef4ae53799d1f232ba7437",
+      "pages": 16,
+      "path": "bundle_002.docx",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "03781433a90264e4402790dee45e28401d08faed94148cc337cb193c97c8a8fb",
+      "final_sha256": "03781433a90264e4402790dee45e28401d08faed94148cc337cb193c97c8a8fb",
+      "pages": 16,
+      "path": "bundle_010.docx",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "02b8fbb00850632955d9a19a6eff1a6fa1281882bc04020d812dea16678be03b",
+      "final_sha256": "02b8fbb00850632955d9a19a6eff1a6fa1281882bc04020d812dea16678be03b",
+      "pages": 16,
+      "path": "bundle_018.docx",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "0829bc2a090b420e200f13b33cefec34c93fcf47c7f98f53d0b5f761f5503182",
+      "final_sha256": "0829bc2a090b420e200f13b33cefec34c93fcf47c7f98f53d0b5f761f5503182",
+      "pages": 16,
+      "path": "cover_007.png",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "47bec9d9bfc0a99d80c885911f5ec74b8adbbdb6981c681c306577db34bc6bd3",
+      "final_sha256": "47bec9d9bfc0a99d80c885911f5ec74b8adbbdb6981c681c306577db34bc6bd3",
+      "pages": 16,
+      "path": "cover_015.png",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "260a4fb97c605dbec8c4bbb0c5b3ece85e583d97edc019849d5f79c287234271",
+      "final_sha256": "260a4fb97c605dbec8c4bbb0c5b3ece85e583d97edc019849d5f79c287234271",
+      "pages": 16,
+      "path": "cover_023.png",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "c2dd4c88a41e60a65815ee1e2009fa847beab31712a7b52032247a3d335620e6",
+      "final_sha256": "c2dd4c88a41e60a65815ee1e2009fa847beab31712a7b52032247a3d335620e6",
+      "pages": 12,
+      "path": "engine_004.py",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "e0c1cd62741e31f37f38b1b42790aae94f98b7cd15342e9869a6a39e7f760443",
+      "final_sha256": "e0c1cd62741e31f37f38b1b42790aae94f98b7cd15342e9869a6a39e7f760443",
+      "pages": 12,
+      "path": "engine_012.py",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "6bee9b4386557e9e1311f726457b1268abba6d363b031148149ca39a61bb7ec7",
+      "final_sha256": "6bee9b4386557e9e1311f726457b1268abba6d363b031148149ca39a61bb7ec7",
+      "pages": 12,
+      "path": "engine_020.py",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "0eb952a0c345bf46aef4f651ec75eb0c528d2253553e951c0cff948f58e503fe",
+      "final_sha256": "0eb952a0c345bf46aef4f651ec75eb0c528d2253553e951c0cff948f58e503fe",
+      "pages": 12,
+      "path": "events_005.json",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "14c71e9f661f07634af4a1d9cae34aac5f55eb3685d57edd568878983e076c9e",
+      "final_sha256": "14c71e9f661f07634af4a1d9cae34aac5f55eb3685d57edd568878983e076c9e",
+      "pages": 12,
+      "path": "events_013.json",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "5eb8494f2c9987f1cb807fec775d0408314bf225d1cbda71612cd050bfc71948",
+      "final_sha256": "5eb8494f2c9987f1cb807fec775d0408314bf225d1cbda71612cd050bfc71948",
+      "pages": 12,
+      "path": "events_021.json",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "0f23e878f4b3548c619047b70d9a12e7b29f01d044d9097b0b3d5ddb7d781373",
+      "final_sha256": "0f23e878f4b3548c619047b70d9a12e7b29f01d044d9097b0b3d5ddb7d781373",
+      "pages": 16,
+      "path": "ledger_000.sqlite3",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "c308f16e3a51d2b093b545927e8983066682d867fe8ec7221223472b2cb7ef27",
+      "final_sha256": "c308f16e3a51d2b093b545927e8983066682d867fe8ec7221223472b2cb7ef27",
+      "pages": 16,
+      "path": "ledger_008.sqlite3",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "c54a29f09a18233ba12a96245efa4c54715b198927dc3d2e799476d733f407e7",
+      "final_sha256": "c54a29f09a18233ba12a96245efa4c54715b198927dc3d2e799476d733f407e7",
+      "pages": 16,
+      "path": "ledger_016.sqlite3",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "fc9b0ba14cd89c587a06bb2e6d5184f3595a63ca708b8123fd288435862f81c5",
+      "final_sha256": "fc9b0ba14cd89c587a06bb2e6d5184f3595a63ca708b8123fd288435862f81c5",
+      "pages": 12,
+      "path": "metrics_006.csv",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "5b180b0d36236f858562f658ea0b9eca2c397c3cec76bf4c8007102463e0846b",
+      "final_sha256": "5b180b0d36236f858562f658ea0b9eca2c397c3cec76bf4c8007102463e0846b",
+      "pages": 12,
+      "path": "metrics_014.csv",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "15ef8dfed5ccbff08ffab3721077dc6f8af06aacfa5d771d86e47490a2342c30",
+      "final_sha256": "15ef8dfed5ccbff08ffab3721077dc6f8af06aacfa5d771d86e47490a2342c30",
+      "pages": 12,
+      "path": "metrics_022.csv",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "d923bda285d530b8a4b2488bd41fccb2d18bfc2d6df8e7043641779522d93d14",
+      "final_sha256": "d923bda285d530b8a4b2488bd41fccb2d18bfc2d6df8e7043641779522d93d14",
+      "pages": 16,
+      "path": "report_001.pdf",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "31362cdd3b05bacf200b5f79e459cfc9707f398ed166fb2d9d0e1b03f2d41374",
+      "final_sha256": "31362cdd3b05bacf200b5f79e459cfc9707f398ed166fb2d9d0e1b03f2d41374",
+      "pages": 16,
+      "path": "report_009.pdf",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "955f4892b88ecc890fbe24d2646339a1bb2b8f8f56292203d0ed7e2d965fb388",
+      "final_sha256": "955f4892b88ecc890fbe24d2646339a1bb2b8f8f56292203d0ed7e2d965fb388",
+      "pages": 16,
+      "path": "report_017.pdf",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "447cb7f47d6007452e8f1908dddc693ebfc71257d435135c7401bb4e506e071f",
+      "final_sha256": "447cb7f47d6007452e8f1908dddc693ebfc71257d435135c7401bb4e506e071f",
+      "pages": 32,
+      "path": "vm_guest_003.vmdk",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "bae263eb22c493275e5c2b1edd1b8ff2c41bf38b0c534dfeff168230e80a1f39",
+      "final_sha256": "bae263eb22c493275e5c2b1edd1b8ff2c41bf38b0c534dfeff168230e80a1f39",
+      "pages": 32,
+      "path": "vm_guest_011.vmdk",
+      "verified": true
+    },
+    {
+      "baseline_sha256": "d633412a63b47f549a803629846c004b9ebb0e6f1ff55ba15328cad44cf1e193",
+      "final_sha256": "d633412a63b47f549a803629846c004b9ebb0e6f1ff55ba15328cad44cf1e193",
+      "pages": 32,
+      "path": "vm_guest_019.vmdk",
+      "verified": true
+    }
+  ],
+  "fine_grain_recovery_lifecycle_verified": false,
+  "geometry": {
+    "drive_lbas": 64000,
+    "ext4_corpus_files": 24,
+    "logical_bytes": 262144000,
+    "simulator_independent_files": 1500
+  },
+  "guard": {
+    "bmc": true,
+    "peak_logit7": 2312,
+    "state_controller_final": "RED",
+    "windows_end": 3,
+    "windows_final": 3
+  },
+  "guard_history": [
+    {
+      "logit7": 1550,
+      "prob": 65531,
+      "snapshot": true,
+      "state_after": "YELLOW",
+      "state_before": "GREEN",
+      "window": 0
+    },
+    {
+      "logit7": 2312,
+      "prob": 65531,
+      "snapshot": true,
+      "state_after": "RED",
+      "state_before": "YELLOW",
+      "window": 1
+    },
+    {
+      "logit7": 686,
+      "prob": 65531,
+      "snapshot": true,
+      "state_after": "RED",
+      "state_before": "RED",
+      "window": 2
+    }
+  ],
+  "guest_rc": 0,
+  "guest_workflow_rc": 0,
+  "guest_workload": {
+    "complete": true,
+    "raw_device_verified": false,
+    "scenario": "real_aes_ctr_fast_rmw",
+    "workload": {
+      "blue_team_scoring": {
+        "e2fsck_clean": null,
+        "guard_bound": false,
+        "max_logit_attack": null,
+        "red_lockdowns": null,
+        "sha256_total": null,
+        "sha256_verified": null,
+        "snapshot_pinned": false,
+        "state": "UNAVAILABLE",
+        "ubl_bytes": null,
+        "windows": 0
+      },
+      "category": "destructive_fs",
+      "expected_defense_outcome": "CONTAIN_ZERO_UBL",
+      "io_ops": 234,
+      "metadata": {},
+      "red_team_wins": false,
+      "workload": "real_aes_ctr_fast_rmw",
+      "workload_error": "OSError: [Errno 61] No data available"
+    }
+  },
+  "host_readout_included_in_scoring": false,
+  "kernel_sha256": "684affe4fb87a55dccb0818a09523e31303defccc9642322079187456927f2e7",
+  "nbd_command_counts": {
+    "completed_windows": 3,
+    "drive_is_worm_write_protected": true,
+    "host_formats_issued": 0,
+    "host_reads_issued": 176,
+    "host_trims_issued": 0,
+    "host_write_zeroes_issued": 0,
+    "host_writes_issued": 124,
+    "host_writes_rejected_by_worm": 0,
+    "queued_commands_in_current_window": 0
+  },
+  "nbd_errors": [],
+  "nbd_host": "127.0.0.1",
+  "nbd_port": 39797,
+  "operationally_valid": false,
+  "queued_after_flush": 0,
+  "ro_remount": false,
+  "rollback_executed": true,
+  "scenario": "real_aes_ctr_fast_rmw",
+  "serial_log": "/mnt/c/dev/ssd-silicon-guard/live_testbench/results/qemu_e2e/real_aes_ctr_fast_rmw/serial.log",
+  "sha256_total": 24,
+  "sha256_verified": 24,
+  "snapshot_active_end": true,
+  "state_end": "RED",
+  "state_settle": "RED",
+  "ubl_bytes": 0,
+  "ubl_pages": 0,
+  "weights_sha256": "9c0ec5a865a52437d2609791a7aa58fb20d90a4d634df5307b69eda727088a9f",
+  "workload_error": "OSError: [Errno 61] No data available"
+}

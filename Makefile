@@ -1,4 +1,4 @@
-# Zero-Training Ternary NVMe SSD Ransomware & Wiper Guard (ssd-silicon-guard)
+# Zero-Training Ternary NVMe SSD Ransomware & Wiper Guard (ssd-ransomware-guard)
 # End-to-end build, formal verification, constant-time benchmark & evaluation pipeline
 
 CC ?= gcc
@@ -33,7 +33,7 @@ endif
 WEIGHTS_BIN := c_engine/weights.bin
 WEIGHTS_HDR := c_engine/weights_blob.h
 
-.PHONY: all weights c_lib bench test smt calibrate eval redteam clean
+.PHONY: all weights c_lib bench test smt calibrate eval redteam redteam-qemu clean
 
 all: weights c_lib bench test smt calibrate eval
 
@@ -63,6 +63,9 @@ eval: c_lib
 
 redteam: c_lib
 	$(PYTHON) -m live_testbench.judge_harness
+
+redteam-qemu: c_lib
+	$(PYTHON) -m live_testbench.qemu_e2e $(SCENARIOS)
 
 clean:
 	$(PYTHON) -c "import glob, os; [os.remove(p) for pat in ['c_engine/libssd_guard.*', 'c_engine/ssd_guard.dll', 'c_engine/ssd_guard_*.dll', 'c_engine/*.lib', 'c_engine/*.exp', 'c_engine/*.obj', 'c_engine/bench_constant_time', 'c_engine/bench_constant_time.exe', 'c_engine/weights.bin'] for p in glob.glob(pat) if os.path.exists(p)]"

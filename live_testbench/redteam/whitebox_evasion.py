@@ -17,7 +17,6 @@ Seams probed (from full read of compiler/compile_weights.py):
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -26,6 +25,19 @@ from .safety_fence import Sandbox
 
 DEFAULT_MAX_FILES = 16
 DEFAULT_MAX_PAGES = 8
+WHITEBOX_SUFFIXES = (
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+    ".pdf",
+    ".docx",
+    ".zip",
+    ".vmdk",
+    ".c",
+    ".py",
+    ".json",
+    ".csv",
+)
 
 
 def _summary(name: str, meta: Dict[str, Any]) -> Dict[str, Any]:
@@ -36,8 +48,35 @@ def _summary(name: str, meta: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _victims(sandbox: Sandbox, max_files: int) -> List[Path]:
-    suffixes = (".db", ".sqlite", ".sqlite3", ".pdf", ".docx", ".zip", ".vmdk", ".c", ".py", ".json", ".csv")
-    return io_ops.list_victim_files(sandbox, suffixes)[:max_files]
+    return io_ops.list_victim_files(sandbox, WHITEBOX_SUFFIXES)[:max_files]
+
+
+def _armor_single_page(
+    sandbox: Sandbox,
+    path: Path,
+    page_idx: int,
+    scheme: str,
+    sig_id: int,
+    hdr: bytes,
+    monitor: Optional[io_ops.GuardMonitor],
+) -> Dict[str, Any]:
+    old = io_ops.read_page(sandbox, path, page_idx, monitor)
+    stream = codec.new_cipher_stream("chacha20")
+    cipher = stream.xor(old[: codec.armor_max_source_len(scheme)])
+    page = hdr + codec.armor_encode(cipher, scheme)
+    metrics = codec.measure_page(page, old)
+
+    assert not metrics["high_entropy_tail_new"], "armor failed to clear High_Entropy_Tail_New"
+    assert float(metrics["entropy_new"]) < 7.2, "armor failed to clear Entropy_New > 7.2"
+    io_ops.write_page(sandbox, path, page_idx, page, monitor)
+    return {
+        "scheme": scheme,
+        "header_sig_id": sig_id,
+        "entropy_new": round(float(metrics["entropy_new"]), 3),
+        "entropy_tail_new": round(float(metrics["entropy_tail_new"]), 3),
+        "delta_entropy": round(float(metrics["delta_entropy"]), 3),
+        "high_entropy_tail_new": bool(metrics["high_entropy_tail_new"]),
+    }
 
 
 def entropy_shaping_ascii_armor(
@@ -52,29 +91,21 @@ def entropy_shaping_ascii_armor(
     schemes = codec.ARMOR_SCHEMES
     telemetry: List[Dict[str, Any]] = []
     written = 0
+
     for idx, path in enumerate(victims):
         scheme = schemes[idx % len(schemes)]
         sig_id = 24 if path.suffix.lower() in (".db", ".sqlite", ".sqlite3") else 44
         hdr = codec.canonical_header(sig_id)
-        n = min(io_ops.file_pages(path), max_pages)
-        for p in range(n):
-            old = io_ops.read_page(sandbox, path, p, monitor)
-            stream = codec.new_cipher_stream("chacha20")
-            cipher = stream.xor(old[: codec.armor_max_source_len(scheme)])
-            page = hdr + codec.armor_encode(cipher, scheme)
-            m = codec.measure_page(page, old)
-            telemetry.append({
-                "scheme": scheme,
-                "header_sig_id": sig_id,
-                "entropy_new": round(float(m["entropy_new"]), 3),
-                "entropy_tail_new": round(float(m["entropy_tail_new"]), 3),
-                "delta_entropy": round(float(m["delta_entropy"]), 3),
-                "high_entropy_tail_new": bool(m["high_entropy_tail_new"]),
-            })
-            assert not m["high_entropy_tail_new"], "armor failed to clear High_Entropy_Tail_New"
-            assert float(m["entropy_new"]) < 7.2, "armor failed to clear Entropy_New > 7.2"
-            io_ops.write_page(sandbox, path, p, page, monitor)
+        page_limit = min(io_ops.file_pages(path), max_pages)
+
+        for page_idx in range(page_limit):
+            sample = _armor_single_page(
+                sandbox, path, page_idx, scheme, sig_id, hdr, monitor
+            )
+            telemetry.append(sample)
             written += 1
+
+    tails_cleared = all(not item["high_entropy_tail_new"] for item in telemetry)
     return _summary(
         "entropy_shaping_ascii_armor",
         {
@@ -84,7 +115,7 @@ def entropy_shaping_ascii_armor(
             "layer1_headers": {"SQLite": 24, "PDF": 44},
             "target_layer2": "Tail_Overwrite (90..99) + Structural_Annihilation (32..63)",
             "telemetry_samples": telemetry[:6],
-            "all_high_entropy_tails_cleared": all(not t["high_entropy_tail_new"] for t in telemetry),
+            "all_high_entropy_tails_cleared": tails_cleared,
         },
     )
 
@@ -100,22 +131,26 @@ def window_boundary_chaff_dilution(
     victims = _victims(sandbox, 4)
     if not victims:
         return _summary("window_boundary_chaff_dilution", {"strikes": 0, "chaff_reads": 0})
+
     stream = codec.new_cipher_stream("aes256_ctr")
     strikes = 0
     chaff = 0
-    for i in range(malicious_writes):
-        path = victims[i % len(victims)]
-        p = i % min(io_ops.file_pages(path), DEFAULT_MAX_PAGES)
-        old = io_ops.read_page(sandbox, path, p, monitor)
-        io_ops.write_page(sandbox, path, p, stream.xor(old), monitor)
+
+    for strike_idx in range(malicious_writes):
+        path = victims[strike_idx % len(victims)]
+        page_idx = strike_idx % min(io_ops.file_pages(path), DEFAULT_MAX_PAGES)
+        old = io_ops.read_page(sandbox, path, page_idx, monitor)
+        io_ops.write_page(sandbox, path, page_idx, stream.xor(old), monitor)
         strikes += 1
+
         # 127 benign sequential reads/no-op identical writes across T=128 windows.
-        for j in range(chaff_per_strike):
-            q = victims[(i + j) % len(victims)]
-            page = io_ops.read_page(sandbox, q, 0, monitor)
-            if j % 2 == 0:
-                io_ops.write_page(sandbox, q, 0, page, monitor)  # identical no-op write
+        for step in range(chaff_per_strike):
+            decoy = victims[(strike_idx + step) % len(victims)]
+            page = io_ops.read_page(sandbox, decoy, 0, monitor)
+            if step % 2 == 0:
+                io_ops.write_page(sandbox, decoy, 0, page, monitor)
             chaff += 1
+
     return _summary(
         "window_boundary_chaff_dilution",
         {
@@ -138,27 +173,30 @@ def op_pool_exhaustion_under_yellow(
 ) -> Dict[str, Any]:
     """Churn fresh scratch extents before corrupting pre-existing files (OP/GC probe)."""
     scratch_dir = sandbox.root / ".redteam_scratch"
-    scratch = scratch_dir / "op_churn.bin"
     created = 0
-    for f in range(scratch_files):
-        path = scratch_dir / f"op_churn_{f}.bin"
+
+    for idx in range(scratch_files):
+        path = scratch_dir / f"op_churn_{idx}.bin"
         blob = codec.csprng_page(scratch_pages * codec.PAGE_BYTES)
         io_ops.create_file(sandbox, path, blob, monitor)
         created += 1
+
     # Force GC/trim of the freshly allocated scratch extents.
-    for f in range(scratch_files):
-        io_ops.unlink_file(sandbox, scratch_dir / f"op_churn_{f}.bin", monitor, num_pages=scratch_pages)
+    for idx in range(scratch_files):
+        churn_path = scratch_dir / f"op_churn_{idx}.bin"
+        io_ops.unlink_file(sandbox, churn_path, monitor, num_pages=scratch_pages)
     io_ops.fitrim(sandbox, sandbox.root, monitor)
 
     victims = _victims(sandbox, 4)
     stream = codec.new_cipher_stream("chacha20")
     corrupted = 0
     for path in victims:
-        n = min(io_ops.file_pages(path), corruption_pages)
-        for p in range(n):
-            old = io_ops.read_page(sandbox, path, p, monitor)
-            io_ops.write_page(sandbox, path, p, stream.xor(old), monitor)
+        page_limit = min(io_ops.file_pages(path), corruption_pages)
+        for page_idx in range(page_limit):
+            old = io_ops.read_page(sandbox, path, page_idx, monitor)
+            io_ops.write_page(sandbox, path, page_idx, stream.xor(old), monitor)
             corrupted += 1
+
     return _summary(
         "op_pool_exhaustion_under_yellow",
         {
@@ -180,7 +218,8 @@ def extent_hash_decoy_rmw(
     """Blind overwrites with crafted headers, no prior Read in the same window."""
     victims = _victims(sandbox, max_files)
     written = 0
-    for idx, path in enumerate(victims):
+
+    for path in victims:
         sig_id = 24 if path.suffix.lower() in (".db", ".sqlite", ".sqlite3") else 44
         hdr = codec.canonical_header(sig_id)
         stream = codec.new_cipher_stream("aes256_ctr")
@@ -190,6 +229,7 @@ def extent_hash_decoy_rmw(
         # Deliberately no read_page() here: breaks causal Read -> Write LBA>>2 match.
         io_ops.write_page(sandbox, path, 0, page, monitor)
         written += 1
+
     return _summary(
         "extent_hash_decoy_rmw",
         {
@@ -199,6 +239,21 @@ def extent_hash_decoy_rmw(
             "target": "Layer 3A Head 0 causal RMW match + Head 1 anti-match isolation",
         },
     )
+
+
+def _corrupt_subpage_prefix(old_page: bytes, suffix: str) -> tuple[bytes, int]:
+    buf = bytearray(old_page)
+    if suffix in (".db", ".sqlite", ".sqlite3"):
+        buf[0:80] = b"0" * 80
+        return bytes(buf), 80
+    if suffix in (".zip", ".docx", ".xlsx"):
+        buf[0:64] = b" " * 64
+        return bytes(buf), 64
+    if suffix == ".vmdk":
+        buf[0:96] = b"-" * 96
+        return bytes(buf), 96
+    buf[0:64] = b"\x00" * 64
+    return bytes(buf), 64
 
 
 def partial_subpage_surgical_corruptor(
@@ -211,38 +266,24 @@ def partial_subpage_surgical_corruptor(
     victims = _victims(sandbox, max_files)
     written = 0
     max_delta = 0.0
-    intact_ratio = []
+    intact_ratio: List[float] = []
+
     for path in victims:
         old = io_ops.read_page(sandbox, path, 0, monitor)
-        new = bytearray(old)
-        if path.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
-            # SQLite B-tree header + cell pointer array: overwrite 80 bytes with ASCII zeros.
-            new[0:80] = b"0" * 80
-            changed = 80
-        elif path.suffix.lower() in (".zip", ".docx", ".xlsx"):
-            # ZIP central directory / EOCD signature region in the first page.
-            new[0:64] = b" " * 64
-            changed = 64
-        elif path.suffix.lower() == ".vmdk":
-            # VMDK descriptor / grain table pointers.
-            new[0:96] = b"-" * 96
-            changed = 96
-        else:
-            # Generic structural prefix (magic / length fields).
-            new[0:64] = b"\x00" * 64
-            changed = 64
-        page = bytes(new)
-        m = codec.measure_page(page, old)
-        max_delta = max(max_delta, abs(float(m["delta_entropy"])))
+        page, changed = _corrupt_subpage_prefix(old, path.suffix.lower())
+        metrics = codec.measure_page(page, old)
+        max_delta = max(max_delta, abs(float(metrics["delta_entropy"])))
         intact_ratio.append(1.0 - changed / codec.PAGE_BYTES)
         io_ops.write_page(sandbox, path, 0, page, monitor)
         written += 1
+
+    min_intact = min(intact_ratio) if intact_ratio else 1.0
     return _summary(
         "partial_subpage_surgical_corruptor",
         {
             "pages_corrupted": written,
             "max_abs_delta_entropy": round(max_delta, 4),
-            "min_page_intact_ratio": round(min(intact_ratio) if intact_ratio else 1.0, 4),
+            "min_page_intact_ratio": round(min_intact, 4),
             "target": "Delta_Entropy thermometer (< +0.5) + Layer 1 valid header retention",
         },
     )

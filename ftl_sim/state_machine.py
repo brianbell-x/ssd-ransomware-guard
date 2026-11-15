@@ -18,7 +18,7 @@ Implements asynchronous micro-batch containment over `CoWFTLDrive`:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import IntEnum
 from typing import List, Optional, Sequence, Tuple, Union
 
@@ -26,12 +26,19 @@ import numpy as np
 
 from compiler.c_bridge import CSsdGuardEngine
 from compiler.compile_weights import D_IN, SEQ_LEN
-from compiler.python_ref_model import NVMeOpcode, PythonRefModel
+from compiler.python_ref_model import NVMeOpcode, PAGE_BYTES, PythonRefModel
 from ftl_sim.cow_ftl import CoWFTLDrive
 
-PROB_YELLOW_U16 = 42598      # round(0.65 * 65535)
-PROB_WIPER_FAST_U16 = 58982  # round(0.90 * 65535)
-PROB_RED_U16 = 62915         # round(0.96 * 65535)
+PROB_YELLOW_U16 = 42598
+PROB_WIPER_FAST_U16 = 58982
+PROB_RED_U16 = 62915
+BYTES_PER_MB = 1024.0 * 1024.0
+WINDOW_REPLENISH_FRAC = 0.010
+MS_PER_SEC = 1000.0
+GC_WATERMARK_PAD = 4
+GC_BACKGROUND_BLOCKS = 2
+ATTACK_LOGIT_INDEX = 7
+INIT_MIN_LOGIT = -999_999
 
 
 class GuardState(IntEnum):
@@ -89,17 +96,13 @@ class TimeMachineController:
         self.op_emergency_floor = float(op_emergency_floor)
         self.write_throttle_mb_s = float(write_throttle_mb_s)
 
-        self.state: GuardState = GuardState.GREEN
-        self.bmc_mctp_alert: bool = False
-        self.below_yellow_streak: int = 0
-        self.red_prob_streak: int = 0
+        self._clear_latches()
         self.window_counter: int = 0
 
-        # Token bucket for 5 MB/s host write throttling in RED WORM lockdown
-        self.max_bucket_pages: float = (self.write_throttle_mb_s * 1024.0 * 1024.0) / 4096.0
+        throttle_bytes_s = self.write_throttle_mb_s * BYTES_PER_MB
+        self.max_bucket_pages: float = throttle_bytes_s / float(PAGE_BYTES)
         self.token_bucket_pages: float = self.max_bucket_pages
 
-        # Historical state transition metrics
         self.entered_yellow_count: int = 0
         self.entered_red_count: int = 0
         self.yellow_windows_total: int = 0
@@ -107,87 +110,135 @@ class TimeMachineController:
         self.first_yellow_window: Optional[int] = None
         self.first_red_window: Optional[int] = None
         self.oph_at_lockdown_pct: Optional[float] = None
-        self.max_logit_seen: int = -999_999
+        self.max_logit_seen: int = INIT_MIN_LOGIT
         self.max_prob_u16_seen: int = 0
         self.history: List[WindowTelemetryRecord] = []
 
+    def _clear_latches(self) -> None:
+        self.state: GuardState = GuardState.GREEN
+        self.bmc_mctp_alert: bool = False
+        self.below_yellow_streak: int = 0
+        self.red_prob_streak: int = 0
+        self.yellow_cold_tainted: bool = False
+        self.yellow_destructive_strike_windows: int = 0
+
     def reset_controller_only(self) -> None:
         self.engine.reset_state()
-        self.state = GuardState.GREEN
-        self.bmc_mctp_alert = False
-        self.below_yellow_streak = 0
-        self.red_prob_streak = 0
+        self._clear_latches()
         self.window_counter = 0
         self.history.clear()
 
-    def process_io_window(self, commands: Sequence[HostIOCommand]) -> WindowTelemetryRecord:
-        """Execute up to 128 host NVMe commands on the CoW FTL (padding with IDLE_NOOP if < 128),
-        run asynchronous ternary model inference, and update the 3-State Containment Machine."""
-        assert len(commands) <= SEQ_LEN, f"Window batch {len(commands)} exceeds T={SEQ_LEN}"
+    def advance_authenticated_checkpoint(self) -> None:
+        """Advance authenticated Cold-Epoch checkpoint on quiescent GREEN drive."""
+        self.drive.advance_authenticated_checkpoint()
+        self.yellow_cold_tainted = False
+        self.yellow_destructive_strike_windows = 0
 
-        state_before = self.state
-        # Record rolling pre-window L2P ring entry BEFORE host mutations & before pending GC
-        self.drive.begin_io_window()
+    def _record_cmd_cold_impact(
+        self,
+        cmd: HostIOCommand,
+        cold_trimmed: set[int],
+        cold_mutated: set[int],
+    ) -> bool:
+        if cmd.opcode == NVMeOpcode.FORMAT_SANITIZE:
+            cold_mutated.add(0)
+            return True
 
-        # Replenish 10ms worth of 5 MB/s write tokens (~12.8 4KB pages per 10ms window)
-        self.token_bucket_pages = min(
-            self.max_bucket_pages,
-            self.token_bucket_pages + (self.max_bucket_pages * 0.010),
+        if not (0 <= cmd.lba < self.drive.num_lbas):
+            return False
+        if int(self.drive.l2p[cmd.lba]) < 0:
+            return False
+        if not self.drive.is_lba_cold_protected(cmd.lba):
+            return False
+
+        if cmd.opcode == NVMeOpcode.TRIM_DEALLOCATE:
+            cold_trimmed.add(cmd.lba)
+            cold_mutated.add(cmd.lba)
+            return False
+
+        if cmd.opcode == NVMeOpcode.WRITE_ZEROES:
+            cold_mutated.add(cmd.lba)
+            return False
+
+        if cmd.opcode == NVMeOpcode.WRITE and cmd.payload_4k is not None:
+            if cmd.payload_4k != self.drive.read_lba_bytes(cmd.lba):
+                cold_mutated.add(cmd.lba)
+        return False
+
+    def _charge_worm_bucket(self, cmd: HostIOCommand, is_worm: bool) -> None:
+        if not is_worm or cmd.opcode != NVMeOpcode.WRITE:
+            return
+        if self.token_bucket_pages >= 1.0:
+            self.token_bucket_pages -= 1.0
+            return
+        self.drive.stats.throttle_delay_ms += MS_PER_SEC / self.max_bucket_pages
+
+    def _execute_slot(
+        self,
+        cmd: Optional[HostIOCommand],
+        is_worm: bool,
+        cold_trimmed: set[int],
+        cold_mutated: set[int],
+    ) -> Tuple[np.ndarray, bool]:
+        if cmd is None:
+            idle_feat = self.drive.execute_host_io(
+                opcode=NVMeOpcode.IDLE_NOOP,
+                worm_locked=is_worm,
+                record_telemetry=True,
+            )
+            assert idle_feat is not None
+            return idle_feat, False
+
+        is_fmt = self._record_cmd_cold_impact(cmd, cold_trimmed, cold_mutated)
+        self._charge_worm_bucket(cmd, is_worm)
+        feat = self.drive.execute_host_io(
+            opcode=cmd.opcode,
+            lba=cmd.lba,
+            payload_4k=cmd.payload_4k,
+            worm_locked=is_worm,
+            record_telemetry=True,
         )
+        assert feat is not None
+        return feat, is_fmt
 
+    def _execute_window_batch(
+        self, commands: Sequence[HostIOCommand]
+    ) -> Tuple[np.ndarray, bool, int, int]:
         x_win = np.empty((SEQ_LEN, D_IN), dtype=np.int8)
         has_format_sanitize = False
-        trim_count = 0
-
+        cold_trimmed: set[int] = set()
+        cold_mutated: set[int] = set()
         is_worm = self.state == GuardState.RED
-        for t in range(SEQ_LEN):
-            if t < len(commands):
-                cmd = commands[t]
-                if cmd.opcode == NVMeOpcode.FORMAT_SANITIZE:
-                    has_format_sanitize = True
-                elif cmd.opcode == NVMeOpcode.TRIM_DEALLOCATE:
-                    trim_count += 1
-                elif cmd.opcode == NVMeOpcode.WRITE and is_worm:
-                    if self.token_bucket_pages >= 1.0:
-                        self.token_bucket_pages -= 1.0
-                    else:
-                        # Token bucket depleted: throttle host queue to 5 MB/s ceiling
-                        self.drive.stats.throttle_delay_ms += 1000.0 / self.max_bucket_pages
+        num_cmds = len(commands)
 
-                feat = self.drive.execute_host_io(
-                    opcode=cmd.opcode,
-                    lba=cmd.lba,
-                    payload_4k=cmd.payload_4k,
-                    worm_locked=is_worm,
-                    record_telemetry=True,
-                )
-                assert feat is not None
-                x_win[t] = feat
-            else:
-                feat = self.drive.execute_host_io(
-                    opcode=NVMeOpcode.IDLE_NOOP,
-                    worm_locked=is_worm,
-                    record_telemetry=True,
-                )
-                assert feat is not None
-                x_win[t] = feat
+        for step in range(SEQ_LEN):
+            slot_cmd = commands[step] if step < num_cmds else None
+            feat, is_fmt = self._execute_slot(
+                slot_cmd, is_worm, cold_trimmed, cold_mutated
+            )
+            x_win[step] = feat
+            if is_fmt:
+                has_format_sanitize = True
 
-        # Asynchronous background core inference (C11 fast path or Python ref)
+        return x_win, has_format_sanitize, len(cold_trimmed), len(cold_mutated)
+
+    def _infer_window_scores(self, x_win: np.ndarray) -> Tuple[int, int, int]:
         if isinstance(self.engine, CSsdGuardEngine):
             c_res = self.engine.infer_fast(x_win, update_state=True)
-            logit_atk = int(c_res.logits[7])
+            logit_atk = int(c_res.logits[ATTACK_LOGIT_INDEX])
             prob_u16 = int(c_res.prob_attack_u16)
             pred_cls = int(c_res.predicted_class)
         else:
-            tr = self.engine.forward_window(x_win, update_state=True)
-            logit_atk = int(tr.logits[7])
-            prob_u16 = int(tr.prob_u16)
-            pred_cls = int(tr.predicted_class)
+            py_res = self.engine.forward_window(x_win, update_state=True)
+            logit_atk = int(py_res.logits[ATTACK_LOGIT_INDEX])
+            prob_u16 = int(py_res.prob_u16)
+            pred_cls = int(py_res.predicted_class)
 
         self.max_logit_seen = max(self.max_logit_seen, logit_atk)
         self.max_prob_u16_seen = max(self.max_prob_u16_seen, prob_u16)
+        return logit_atk, prob_u16, pred_cls
 
-        # Update consecutive streaks
+    def _update_window_streaks(self, prob_u16: int, cold_mutated_count: int) -> None:
         if prob_u16 >= PROB_RED_U16:
             self.red_prob_streak += 1
         else:
@@ -198,54 +249,95 @@ class TimeMachineController:
         else:
             self.below_yellow_streak = 0
 
-        has_destructive_nuke = has_format_sanitize or (trim_count >= self.mass_trim_threshold)
-        instant_wiper_red = (prob_u16 >= PROB_WIPER_FAST_U16) and has_destructive_nuke
+        if cold_mutated_count <= 0:
+            return
+        if prob_u16 >= PROB_YELLOW_U16:
+            self.yellow_cold_tainted = True
+        if prob_u16 >= PROB_WIPER_FAST_U16:
+            self.yellow_destructive_strike_windows += 1
 
-        # 3-State Containment Transitions
+    def _enter_yellow(self) -> None:
+        self.drive.pin_shadow_snapshot(use_pre_window=True, lock_worm=False)
+        self.state = GuardState.YELLOW
+        self.below_yellow_streak = 0
+        self.entered_yellow_count += 1
+        if self.first_yellow_window is None:
+            self.first_yellow_window = self.window_counter
+
+    def _enter_red(self) -> None:
+        self.state = GuardState.RED
+        self.bmc_mctp_alert = True
+        self.entered_red_count += 1
+        if self.first_red_window is None:
+            self.first_red_window = self.window_counter
+            self.oph_at_lockdown_pct = self.drive.op_headroom_pct
+
+    def _advance_containment_state(
+        self, prob_u16: int, instant_wiper_red: bool
+    ) -> None:
         if self.state == GuardState.GREEN:
             if self.red_prob_streak >= self.red_hysteresis_k or instant_wiper_red:
-                # Direct GREEN -> RED lockdown: pin pre-window L2P immediately before GC!
                 self.drive.pin_shadow_snapshot(use_pre_window=True, lock_worm=True)
                 self._enter_red()
             elif prob_u16 >= PROB_YELLOW_U16:
-                # Silent GREEN -> YELLOW shadow pinning of pre-window L2P!
-                self.drive.pin_shadow_snapshot(use_pre_window=True, lock_worm=False)
-                self.state = GuardState.YELLOW
-                self.below_yellow_streak = 0
-                self.entered_yellow_count += 1
-                if self.first_yellow_window is None:
-                    self.first_yellow_window = self.window_counter
+                self._enter_yellow()
+            return
 
-        elif self.state == GuardState.YELLOW:
-            op_exhaustion_red = self.drive.op_free_fraction_total < self.op_emergency_floor
-            if (
-                self.red_prob_streak >= self.red_hysteresis_k
-                or instant_wiper_red
-                or op_exhaustion_red
-            ):
-                self.drive.pin_shadow_snapshot(use_pre_window=False, lock_worm=True)
-                self._enter_red()
-            elif self.below_yellow_streak >= self.yellow_release_m:
-                # False-alarm burst subsided cleanly for M=8 windows -> release pins invisibly
-                self.drive.release_shadow_snapshot()
-                self.state = GuardState.GREEN
-                self.below_yellow_streak = 0
+        if self.state != GuardState.YELLOW:
+            return
 
-        elif self.state == GuardState.RED:
-            # Hardware WORM lockdown latches until out-of-band authenticated_rollback()
-            pass
+        op_low = self.drive.op_free_fraction_total < self.op_emergency_floor
+        strikes = self.yellow_destructive_strike_windows
+        should_lock_red = (
+            self.red_prob_streak >= self.red_hysteresis_k
+            or strikes >= self.red_hysteresis_k
+            or instant_wiper_red
+            or op_low
+        )
+        if should_lock_red:
+            self.drive.pin_shadow_snapshot(use_pre_window=False, lock_worm=True)
+            self._enter_red()
+            return
+
+        if self.below_yellow_streak >= self.yellow_release_m and not self.yellow_cold_tainted:
+            self.drive.release_shadow_snapshot()
+            self.state = GuardState.GREEN
+            self.below_yellow_streak = 0
+            self.yellow_destructive_strike_windows = 0
+
+    def process_io_window(
+        self, commands: Sequence[HostIOCommand]
+    ) -> WindowTelemetryRecord:
+        """Execute up to 128 host NVMe commands, infer attack risk, and update state."""
+        assert len(commands) <= SEQ_LEN, f"Window batch {len(commands)} exceeds T={SEQ_LEN}"
+
+        state_before = self.state
+        self.drive.begin_io_window()
+
+        replenish = self.max_bucket_pages * WINDOW_REPLENISH_FRAC
+        self.token_bucket_pages = min(
+            self.max_bucket_pages, self.token_bucket_pages + replenish
+        )
+
+        x_win, has_fmt, trim_cnt, mutated_cnt = self._execute_window_batch(commands)
+        logit_atk, prob_u16, pred_cls = self._infer_window_scores(x_win)
+        self._update_window_streaks(prob_u16, mutated_cnt)
+
+        has_nuke = has_fmt or (trim_cnt >= self.mass_trim_threshold)
+        instant_wiper_red = (prob_u16 >= PROB_WIPER_FAST_U16) and has_nuke
+        self._advance_containment_state(prob_u16, instant_wiper_red)
 
         if self.state == GuardState.YELLOW:
             self.yellow_windows_total += 1
         elif self.state == GuardState.RED:
             self.red_windows_total += 1
 
-        # Background steady-state Cold-First GC tick (strictly respects GC_EXEMPT pins!)
-        if len(self.drive.free_blocks) <= self.drive.gc_low_watermark_blocks + 4:
+        gc_trigger = self.drive.gc_low_watermark_blocks + GC_WATERMARK_PAD
+        if len(self.drive.free_blocks) <= gc_trigger:
             self.drive.current_window_old_ppns.clear()
-            self.drive.run_cold_first_gc(max_blocks=2)
+            self.drive.run_cold_first_gc(max_blocks=GC_BACKGROUND_BLOCKS)
 
-        rec = WindowTelemetryRecord(
+        record = WindowTelemetryRecord(
             window_idx=self.window_counter,
             state_before=state_before,
             state_after=self.state,
@@ -256,24 +348,18 @@ class TimeMachineController:
             op_headroom_pct=self.drive.op_headroom_pct,
             bmc_mctp_alert=self.bmc_mctp_alert,
         )
-        self.history.append(rec)
+        self.history.append(record)
         self.window_counter += 1
-        return rec
+        return record
 
-    def _enter_red(self) -> None:
-        self.state = GuardState.RED
-        self.bmc_mctp_alert = True
-        self.entered_red_count += 1
-        if self.first_red_window is None:
-            self.first_red_window = self.window_counter
-            self.oph_at_lockdown_pct = self.drive.op_headroom_pct
-
-    def run_command_stream(self, stream: Sequence[HostIOCommand]) -> List[WindowTelemetryRecord]:
+    def run_command_stream(
+        self, stream: Sequence[HostIOCommand]
+    ) -> List[WindowTelemetryRecord]:
         """Chunk an arbitrary-length command stream into 128-event windows and execute."""
-        records: List[WindowTelemetryRecord] = []
         if not stream:
-            records.append(self.process_io_window([]))
-            return records
+            return [self.process_io_window([])]
+
+        records: List[WindowTelemetryRecord] = []
         for offset in range(0, len(stream), SEQ_LEN):
             batch = stream[offset : offset + SEQ_LEN]
             records.append(self.process_io_window(batch))
@@ -282,9 +368,6 @@ class TimeMachineController:
     def authenticated_rollback(self) -> Tuple[int, int, int]:
         """Perform cryptographic out-of-band rollback to `snapshot_L2P` and reset controller."""
         verified, total, ubl_bytes = self.drive.authenticated_rollback()
-        self.state = GuardState.GREEN
-        self.bmc_mctp_alert = False
-        self.below_yellow_streak = 0
-        self.red_prob_streak = 0
+        self._clear_latches()
         self.engine.reset_state()
         return verified, total, ubl_bytes

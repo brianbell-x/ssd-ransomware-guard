@@ -85,9 +85,17 @@ def _make_runner(
         io_ops.set_active_monitor(mon)
         err: Optional[str] = None
         meta: Dict[str, Any] = {}
+        workload_errors = (
+            OSError,
+            RuntimeError,
+            ValueError,
+            LookupError,
+            AssertionError,
+            TypeError,
+        )
         try:
             meta = fn(sb, mon)
-        except Exception as exc:  # noqa: BLE001
+        except workload_errors as exc:
             err = f"{type(exc).__name__}: {exc}"
         finally:
             io_ops.set_active_monitor(None)
