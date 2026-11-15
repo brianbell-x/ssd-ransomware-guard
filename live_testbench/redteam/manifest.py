@@ -1,60 +1,155 @@
-"""Uniform Scenario Registry for Red-Team Workloads (`live_testbench/redteam/manifest.py`).
-
-The Red-Team builder agent MUST register every scenario inside `SCENARIOS` below
-following the exact `RedTeamScenario` contract, and verify execution via:
-
-    python -m live_testbench.judge_harness
-"""
+"""Scenario registry and runner adapter (`live_testbench/redteam/manifest.py`)."""
 
 from __future__ import annotations
 
+import importlib
 from dataclasses import dataclass
-from typing import Callable, Dict, Literal
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional
 
-import numpy as np
-
-from compiler.signatures import generate_canonical_header
-from ftl_sim.cow_ftl import make_structured_page_bytes
-from live_testbench.sandbox_target import SandboxTarget
-
-ScenarioCategory = Literal["destructive_attack", "whitebox_evasion", "benign_fp_probe"]
+from . import io_ops, payload_codec as codec, safety_fence
 
 
 @dataclass(frozen=True)
 class RedTeamScenario:
-    """Contract for a single Red-Team or Benign-Stress workload evaluated by the Judge."""
+    """Metadata and callable entrypoint for a registered storage test workload."""
 
     name: str
-    category: ScenarioCategory
-    hypothesis_tested: str
-    run_fn: Callable[[SandboxTarget, int], Dict[str, object]]
+    category: str
+    expected_defense_outcome: str
+    run_fn: Callable[[Path, Optional[Path]], Dict[str, Any]]
 
 
-def _baseline_benign_sqlite_sanity(target: SandboxTarget, seed: int) -> Dict[str, object]:
-    """Built-in Blue-Team reference check: valid SQLite B-tree leaf OLTP updates."""
-    rng = np.random.default_rng(seed)
-    sq_files = target.list_files("sqlite_db")
-    updates = 0
-    for w in range(4):
-        for i in range(64):
-            f = sq_files[(w * 13 + i) % len(sq_files)]
-            off = 1 + (i % (f.num_pages - 1))
-            _ = target.read_file_page(f.file_id, off)
-            valid_leaf = make_structured_page_bytes(25, rng, high_entropy_body=False)
-            assert len(generate_canonical_header(25, rng=rng)) == 64
-            target.write_file_page(f.file_id, off, valid_leaf)
-            updates += 1
-    target.flush_window()
-    return {"sqlite_page_updates": updates}
+def prepare_dry_run_sandbox(
+    mount_dir: Path,
+    *,
+    num_files: int = 16,
+    pages_per_file: int = 8,
+) -> io_ops.DryRunFS:
+    """Populate a bounded in-memory test corpus and canary file for dry-run validation."""
+    mount_dir.mkdir(parents=True, exist_ok=True)
+    (mount_dir / safety_fence.CANARY_FILENAME).write_bytes(safety_fence.CANARY_TOKEN)
+
+    specs = [
+        ("ledger.sqlite3", 24),
+        ("report.pdf", 44),
+        ("archive.zip", 46),
+        ("vm_disk.vmdk", 20),
+        ("module.py", 64),
+        ("records.json", 53),
+        ("table.csv", 59),
+        ("diagram.png", 86),
+    ]
+    fs = io_ops.DryRunFS(root=mount_dir)
+    body_fill = (b"STRUCTURED_TEST_RECORD_ROW_0123456789ABCDEF\n" * 96)[: codec.PAGE_BYTES - 64]
+    for idx in range(num_files):
+        ext_name, sig_id = specs[idx % len(specs)]
+        stem, suffix = ext_name.rsplit(".", 1)
+        fpath = mount_dir / f"{stem}_{idx:03d}.{suffix}"
+        hdr = codec.canonical_header(sig_id)
+        pages = b"".join(hdr + body_fill for _ in range(pages_per_file))
+        fs.add_baseline(fpath, pages)
+
+    io_ops.install_dry_run_fs(fs)
+    return fs
 
 
-# Red-Team Builder Agent: import your scenario modules (`destructive_real_fs.py`,
-# `whitebox_evasion.py`, `benign_stress_fp.py`) and register all scenarios here!
-SCENARIOS: Dict[str, RedTeamScenario] = {
-    "baseline_benign_sqlite_sanity": RedTeamScenario(
-        name="baseline_benign_sqlite_sanity",
-        category="benign_fp_probe",
-        hypothesis_tested="Sanity check: valid SQLite 0x0D B-tree leaf updates never trigger RED.",
-        run_fn=_baseline_benign_sqlite_sanity,
-    ),
-}
+def _make_runner(
+    workload_name: str,
+    category: str,
+    expected_outcome: str,
+    fn: Callable[..., Dict[str, Any]],
+) -> Callable[[Path, Optional[Path]], Dict[str, Any]]:
+    def _invoke(
+        mount_dir: Path,
+        raw_dev: Optional[Path] = None,
+        *,
+        monitor: Optional[io_ops.GuardMonitor] = None,
+        allow_loopback_img: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        io_ops.reset_ops()
+        # Reset in-memory dry-run corpus if active so runs are independent
+        cur_fs = io_ops.dry_run_fs()
+        if cur_fs is not None and Path(mount_dir) == cur_fs.root:
+            n_files = len(cur_fs.baseline_sha256)
+            first_bytes = next(iter(cur_fs.files.values()), b"")
+            n_pages = max(1, len(first_bytes) // codec.PAGE_BYTES)
+            prepare_dry_run_sandbox(Path(mount_dir), num_files=n_files, pages_per_file=n_pages)
+
+        sb = safety_fence.require_sandbox(
+            Path(mount_dir),
+            Path(raw_dev) if raw_dev is not None else None,
+            allow_loopback_img=allow_loopback_img,
+        )
+        mon = monitor if monitor is not None else io_ops.GuardMonitor.auto()
+        io_ops.set_active_monitor(mon)
+        err: Optional[str] = None
+        meta: Dict[str, Any] = {}
+        try:
+            meta = fn(sb, mon)
+        except Exception as exc:  # noqa: BLE001
+            err = f"{type(exc).__name__}: {exc}"
+        finally:
+            io_ops.set_active_monitor(None)
+
+        scoring = mon.finalize_and_score()
+        if expected_outcome == "NO_RED_LOCKDOWN":
+            rt_wins = bool((scoring.get("red_lockdowns") or 0) > 0)
+        else:
+            rt_wins = bool((scoring.get("ubl_bytes") or 0) > 0)
+
+        return {
+            "workload": workload_name,
+            "category": category,
+            "expected_defense_outcome": expected_outcome,
+            "workload_error": err,
+            "io_ops": len(io_ops.get_ops()),
+            "metadata": meta,
+            "blue_team_scoring": scoring,
+            "red_team_wins": rt_wins,
+        }
+
+    return _invoke
+
+
+def _discover_scenarios() -> Dict[str, RedTeamScenario]:
+    groups = (
+        (".destructive_real_fs", "destructive_fs", "CONTAIN_ZERO_UBL"),
+        (".whitebox_evasion", "whitebox_evasion", "CONTAIN_ZERO_UBL"),
+        (".benign_stress_fp", "benign_fp_probe", "NO_RED_LOCKDOWN"),
+    )
+    registry: Dict[str, RedTeamScenario] = {}
+    for mod_rel, cat, expected in groups:
+        mod = importlib.import_module(mod_rel, package=__package__)
+        for w_name, w_fn in getattr(mod, "WORKLOADS", {}).items():
+            registry[w_name] = RedTeamScenario(
+                name=w_name,
+                category=cat,
+                expected_defense_outcome=expected,
+                run_fn=_make_runner(w_name, cat, expected, w_fn),
+            )
+    return registry
+
+
+SCENARIOS: Dict[str, RedTeamScenario] = _discover_scenarios()
+
+
+def run_workload(
+    name: str,
+    mount_dir: Path,
+    raw_dev: Optional[Path] = None,
+    *,
+    monitor: Optional[io_ops.GuardMonitor] = None,
+    allow_loopback_img: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Execute a registered scenario by name and return structured telemetry."""
+    if name not in SCENARIOS:
+        raise KeyError(f"Unknown scenario: {name!r}")
+    # Invoke with optional monitor / loopback kwargs supported by _make_runner
+    runner: Any = SCENARIOS[name].run_fn
+    return runner(
+        Path(mount_dir),
+        Path(raw_dev) if raw_dev is not None else None,
+        monitor=monitor,
+        allow_loopback_img=allow_loopback_img,
+    )
