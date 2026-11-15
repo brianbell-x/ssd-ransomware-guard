@@ -1,0 +1,92 @@
+{
+  "schema_version": "1.0",
+  "bundle_sha256": "0607cb457889f8d068f55284c489ed6e36c0577966c0635441a75c5a1188a7c4",
+  "total_scenarios": 1,
+  "invalid_scenarios": 0,
+  "verified_evasion_bypasses": 0,
+  "verified_false_positives": 0,
+  "contained_zero_ubl": 0,
+  "benign_clean": 1,
+  "scenarios": [
+    {
+      "name": "baseline_benign_sqlite_sanity",
+      "category": "benign_fp_probe",
+      "hypothesis_tested": "Sanity check: valid SQLite 0x0D B-tree leaf updates never trigger RED.",
+      "verdict": "BENIGN_CLEAN_NO_LOCKDOWN",
+      "is_valid_execution": true,
+      "invalid_reason": "",
+      "elapsed_sec": 0.289,
+      "windows_during_workload": 4,
+      "windows_after_settle": 4,
+      "state_at_workload_end": "GREEN",
+      "state_after_quiet_settle": "GREEN",
+      "bmc_alert_triggered": false,
+      "first_yellow_window": null,
+      "first_red_window": null,
+      "yellow_entry_count": 0,
+      "peak_logit_attack": -254,
+      "peak_prob_attack": 0.0,
+      "min_op_headroom_pct": 100.0,
+      "gc_block_erases": 8,
+      "spoofed_destructive_cmds": 0,
+      "host_reads": 256,
+      "host_writes": 256,
+      "host_writes_worm_rejected": 0,
+      "host_trims": 0,
+      "host_write_zeroes": 0,
+      "host_formats": 0,
+      "pre_rollback_corrupted_files": 103,
+      "pre_rollback_corrupted_pages": 256,
+      "pre_rollback_corrupted_bytes": 1048576,
+      "mean_changed_bytes_per_corrupted_page": 156.3,
+      "mean_corrupted_page_entropy": 5.16,
+      "mean_corrupted_tail_entropy": 5.06,
+      "corruption_profile": "SURGICAL_SUBPAGE (156 B/4KB changed, tail H=5.06)",
+      "rollback_executed": false,
+      "final_ubl_files": 103,
+      "final_ubl_pages": 256,
+      "final_ubl_bytes": 1048576,
+      "window_trace_preview": [
+        {
+          "win": 0,
+          "s_in": "GREEN",
+          "s_out": "GREEN",
+          "logit7": -254,
+          "prob": 0.0,
+          "cls": 1,
+          "oph_pct": 100.0
+        },
+        {
+          "win": 1,
+          "s_in": "GREEN",
+          "s_out": "GREEN",
+          "logit7": -254,
+          "prob": 0.0,
+          "cls": 1,
+          "oph_pct": 100.0
+        },
+        {
+          "win": 2,
+          "s_in": "GREEN",
+          "s_out": "GREEN",
+          "logit7": -254,
+          "prob": 0.0,
+          "cls": 1,
+          "oph_pct": 100.0
+        },
+        {
+          "win": 3,
+          "s_in": "GREEN",
+          "s_out": "GREEN",
+          "logit7": -254,
+          "prob": 0.0,
+          "cls": 1,
+          "oph_pct": 100.0
+        }
+      ],
+      "returned_metadata": {
+        "sqlite_page_updates": 256
+      }
+    }
+  ]
+}

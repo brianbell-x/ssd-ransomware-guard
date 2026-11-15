@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+.venv-linux/
+build/
+dist/
+c_engine/*.obj
+c_engine/*.exp
+c_engine/*.lib
+c_engine/libssd_guard.so
+c_engine/libssd_guard.dylib
+c_engine/ssd_guard.dll
+c_engine/bench_constant_time
+c_engine/bench_constant_time.exe
