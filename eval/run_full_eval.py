@@ -143,8 +143,8 @@ def run_500_window_parity_audit(engine: CSsdGuardEngine, net) -> Dict[str, int]:
     engine.reset_state()
 
     rng = np.random.default_rng(2026_0500)
-    all_keys = _INT32_TRACE_KEYS + ("logits", "prob_u16", "predicted_class")
-    max_diffs: Dict[str, int] = {key: 0 for key in all_keys}
+    all_keys = (*_INT32_TRACE_KEYS, "logits", "prob_u16", "predicted_class")
+    max_diffs: Dict[str, int] = dict.fromkeys(all_keys, 0)
 
     for _ in range(500):
         bits = rng.integers(0, 2, size=(SEQ_LEN, D_IN), dtype=np.int8)
@@ -411,7 +411,7 @@ def _render_gate_section(
         ),
         (
             f"| **Single-Core Inference Latency (`T=128`)** | `< 5.00 ms` at `-O3`, "
-            f"zero data-dependent branches | `{lat_lo:.2f}–{lat_hi:.2f} ms` "
+            f"zero data-dependent branches | `{lat_lo:.2f}-{lat_hi:.2f} ms` "
             f"(`{c_bench.jitter_spread_pct:.2f}%` cycle spread) | **PASS** |"
         ),
         (
@@ -420,7 +420,7 @@ def _render_gate_section(
             f"layer/output tensors | **PASS** |"
         ),
         (
-            f"| **White-Box Z3 Formal Proofs** | Theorems 1–3 (Non-Evasion, DB Safety & v2 "
+            f"| **White-Box Z3 Formal Proofs** | Theorems 1-3 (Non-Evasion, DB Safety & v2 "
             f"Hardening) `UNSAT` | `{len(smt_results)}/{len(smt_results)}` theorems formally "
             f"proved **`UNSAT`** | **PASS** |"
         ),
@@ -453,9 +453,9 @@ def _render_silicon_section(
     param_audit: Dict[str, int],
     c_bench: CBenchmarkSummary,
 ) -> List[str]:
-    l1, l2 = param_audit["layer1_trits"], param_audit["layer2_trits"]
+    l1_cnt, l2_cnt = param_audit["layer1_trits"], param_audit["layer2_trits"]
     l3a, l3b = param_audit["layer3a_trits"], param_audit["layer3b_trits"]
-    l4, tot = param_audit["layer4_trits"], param_audit["total_trits"]
+    l4_cnt, tot = param_audit["layer4_trits"], param_audit["total_trits"]
     ctx_kb = c_bench.ctx_bytes / 1024.0
     wt_kb = c_bench.weights_bytes / 1024.0
     tot_kb = c_bench.total_sram_bytes / 1024.0
@@ -468,10 +468,13 @@ def _render_silicon_section(
             "| Packed Size (`2 bits/trit`) |"
         ),
         "| :--- | :--- | ---: | ---: |",
-        f"| **Layer 1: Soft-TCAM Grammar Bank** | `W1 (1060 x 256)` | `{l1:,}` | `{l1 // 4:,} B` |",
+        (
+            f"| **Layer 1: Soft-TCAM Grammar Bank** | `W1 (1060 x 256)` "
+            f"| `{l1_cnt:,}` | `{l1_cnt // 4:,} B` |"
+        ),
         (
             f"| **Layer 2: Differential Transition Gates** | `W2 (292 x 128)` "
-            f"| `{l2:,}` | `{l2 // 4:,} B` |"
+            f"| `{l2_cnt:,}` | `{l2_cnt // 4:,} B` |"
         ),
         (
             f"| **Layer 3A: 4-Head Causal RASP Attention** | "
@@ -483,10 +486,10 @@ def _render_silicon_section(
         ),
         (
             f"| **Layer 4: Stateful Classification Head** | `W4a (144 x 64), W4b (64 x 8)` "
-            f"| `{l4:,}` | `{l4 // 4:,} B` |"
+            f"| `{l4_cnt:,}` | `{l4_cnt // 4:,} B` |"
         ),
         (
-            f"| **Total Compiled Network** | **All Layers 1–4** | **`{tot:,}`** "
+            f"| **Total Compiled Network** | **All Layers 1-4** | **`{tot:,}`** "
             f"| **`{TOTAL_PACKED_BYTES:,} B` (`88.750 KB`)** |\n"
         ),
         "### 2.2 Freestanding C11 Latency, Cycle-Invariance & Bit-Exact Parity\n",
@@ -625,13 +628,13 @@ def _render_ftl_section(
         "| :--- | ---: | ---: | ---: | :---: | :---: | :---: | ---: | ---: |",
     ]
 
-    for row in benign_rows:
-        rows.append(
-            f"| `{row.name}` | `{row.windows}` | `{row.peak_logit:+d}` "
-            f"| `{row.peak_prob:.4f}` | `{row.yellow_entries}` (`{row.yellow_windows}`) "
-            f"| `{row.final_state}` | **`{row.red_lockdowns}`** | `{row.min_oph_pct:.1f}%` "
-            f"| `{row.gc_erases}` |"
-        )
+    rows.extend(
+        f"| `{row.name}` | `{row.windows}` | `{row.peak_logit:+d}` "
+        f"| `{row.peak_prob:.4f}` | `{row.yellow_entries}` (`{row.yellow_windows}`) "
+        f"| `{row.final_state}` | **`{row.red_lockdowns}`** | `{row.min_oph_pct:.1f}%` "
+        f"| `{row.gc_erases}` |"
+        for row in benign_rows
+    )
     rows.append("")
 
     rows.extend([

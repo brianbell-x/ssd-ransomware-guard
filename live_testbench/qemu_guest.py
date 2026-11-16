@@ -42,13 +42,13 @@ def nvme_admin(dev: str, opcode: int) -> dict:
     struct.pack_into("<I", cmd, 56, 3000)
 
     try:
-        fd = os.open(dev, os.O_RDWR)
+        dev_fd = os.open(dev, os.O_RDWR)
         try:
-            rc = fcntl.ioctl(fd, NVME_IOCTL_ADMIN_CMD, cmd, True)
+            ioctl_rc = fcntl.ioctl(dev_fd, NVME_IOCTL_ADMIN_CMD, cmd, True)
         finally:
-            os.close(fd)
+            os.close(dev_fd)
         return {
-            "ioctl_returncode": rc,
+            "ioctl_returncode": ioctl_rc,
             "nvme_result": struct.unpack_from("<I", cmd, 68)[0],
             "executed": True,
         }

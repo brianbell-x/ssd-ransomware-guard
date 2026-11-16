@@ -1,19 +1,8 @@
-"""Copy-on-Write (CoW) Flash Translation Layer (FTL) & Dirty-Drive NAND Simulator.
+"""Copy-on-Write Flash Translation Layer and dirty-drive NAND simulator.
 
-Models enterprise NVMe SSD flash physics:
-  - 64,000 logical 4KB LBAs (256 MB logical) + 25% Over-Provisioning = 80,000 physical
-    4KB NAND pages organized into 1,250 erase blocks of 64 pages.
-  - True out-of-place Copy-on-Write: host overwrites allocate a fresh physical page,
-    update `L2P[lba]`, and mark the old physical page `STALE` while leaving its 4KB
-    plaintext physically intact on NAND until Cold-First Garbage Collection erases
-    that block.
-  - Mandatory 85%-utilization dirty-drive pre-aging (`precondition_dirty_drive()`)
-    with realistic filesystem metadata, SQLite/Postgres/RocksDB databases, PDFs,
-    DOCX/ZIPs, source code, JSON/CSVs, JPEGs, `.vmdk` extents, and `.pak` archives,
-    followed by untrimmed random churn so GC runs continuously near steady-state.
-  - Shadow-pinned `snapshot_L2P` (`GC_EXEMPT`), O(1) atomic Time-Machine rollback
-    with per-file SHA-256 verification, and `< 2 MB` PLP supercapacitor differential
-    L2P flush & power-yank recovery.
+Models out-of-place NAND page writes, cold-first garbage collection, per-LBA
+wrapping allocation epochs, 85%-utilization dirty-drive preconditioning,
+shadow-pinned L2P rollback, and supercapacitor power-loss recovery.
 """
 
 from __future__ import annotations
@@ -117,9 +106,9 @@ SCRATCH_FILL_SIGS = (
 CHURN_STEP_SIGS = (SIG_SQLITE_LEAF, SIG_JSON_OBJ, SIG_SYSLOG)
 
 
-def wrap_leq_u32(a: int, b: int) -> bool:
-    """Modular 32-bit epoch comparison: True iff a <= b in wrapping uint32 space."""
-    return ((int(b) - int(a)) & UINT32_MASK) < HALF_U32_SPAN
+def wrap_leq_u32(lhs: int, rhs: int) -> bool:
+    """Modular 32-bit epoch comparison: True iff lhs <= rhs in wrapping uint32 space."""
+    return ((int(rhs) - int(lhs)) & UINT32_MASK) < HALF_U32_SPAN
 
 
 @dataclass
@@ -213,7 +202,7 @@ class CoWFTLDrive:
         self.op_ratio = float(op_ratio)
         self.pages_per_block = int(pages_per_block)
 
-        raw_pages = int(round(self.num_lbas * (1.0 + self.op_ratio)))
+        raw_pages = round(self.num_lbas * (1.0 + self.op_ratio))
         self.num_blocks = (raw_pages + self.pages_per_block - 1) // self.pages_per_block
         self.num_phys_pages = self.num_blocks * self.pages_per_block
 
@@ -255,7 +244,7 @@ class CoWFTLDrive:
         self.files: Dict[str, FileExtentRecord] = {}
         self.stats = FTLStats()
 
-    def clone(self) -> "CoWFTLDrive":
+    def clone(self) -> CoWFTLDrive:
         """Fast deep copy of a pre-aged dirty drive (~60ms) for deterministic runs."""
         cloned = CoWFTLDrive.__new__(CoWFTLDrive)
         for attr in self._SCALAR_ATTRS:
@@ -447,17 +436,24 @@ class CoWFTLDrive:
         self.block_write_ptr[blk_idx] = offset + 1
         return blk_idx * self.pages_per_block + offset
 
+    def _alloc_from_active(self, is_gc: bool) -> int:
+        blk_idx = self.active_gc_block if is_gc else self.active_host_block
+        while self.block_write_ptr[blk_idx] >= self.pages_per_block:
+            if is_gc:
+                if not self.free_blocks:
+                    raise RuntimeError("GC reserve block exhausted!")
+                blk_idx = self.free_blocks.pop()
+                self.active_gc_block = blk_idx
+            else:
+                blk_idx = self._pop_next_host_block()
+                self.active_host_block = blk_idx
+        return self._next_ppn_in_block(blk_idx)
+
     def _alloc_host_ppn(self) -> int:
-        while self.block_write_ptr[self.active_host_block] >= self.pages_per_block:
-            self.active_host_block = self._pop_next_host_block()
-        return self._next_ppn_in_block(self.active_host_block)
+        return self._alloc_from_active(is_gc=False)
 
     def _alloc_gc_ppn(self) -> int:
-        if self.block_write_ptr[self.active_gc_block] >= self.pages_per_block:
-            if not self.free_blocks:
-                raise RuntimeError("GC reserve block exhausted!")
-            self.active_gc_block = self.free_blocks.pop()
-        return self._next_ppn_in_block(self.active_gc_block)
+        return self._alloc_from_active(is_gc=True)
 
     def _candidate_gc_blocks(
         self, protected_blocks: set[int], min_reclaim: int
@@ -648,6 +644,55 @@ class CoWFTLDrive:
             self._retire_old_ppn(cur_ppn)
             self.l2p[lba_idx] = UNMAPPED_PPN
 
+    def _apply_host_mutation(
+        self,
+        opcode: NVMeOpcode,
+        lba: int,
+        old_ppn: int,
+        old_unmapped: bool,
+        payload_4k: Optional[bytes],
+        worm_locked: bool,
+        track: bool,
+    ) -> None:
+        if opcode == NVMeOpcode.WRITE:
+            assert payload_4k is not None and len(payload_4k) == PAGE_BYTES
+            self.stats.host_writes += 1
+            if self._should_spoof_worm_write(worm_locked):
+                return
+            page_arr = np.frombuffer(payload_4k, dtype=np.uint8)
+            self._commit_lba_write(lba, old_ppn, old_unmapped, page_arr, track)
+            return
+
+        if opcode == NVMeOpcode.TRIM_DEALLOCATE:
+            self.stats.host_trims += 1
+            if worm_locked:
+                self.stats.spoofed_destructive_cmds += 1
+                return
+            if old_ppn >= 0:
+                self._save_cold_origin(lba, old_ppn, track)
+                self._retire_old_ppn(old_ppn)
+                self.l2p[lba] = UNMAPPED_PPN
+            return
+
+        if opcode == NVMeOpcode.WRITE_ZEROES:
+            self.stats.host_write_zeroes += 1
+            if worm_locked:
+                self.stats.spoofed_destructive_cmds += 1
+                return
+            zero_buf = np.zeros(PAGE_BYTES, dtype=np.uint8)
+            self._commit_lba_write(lba, old_ppn, old_unmapped, zero_buf, track)
+            return
+
+        if opcode == NVMeOpcode.FORMAT_SANITIZE:
+            self.stats.host_formats += 1
+            if worm_locked or self.snapshot_active:
+                self.stats.spoofed_destructive_cmds += 1
+                return
+            self._unmap_all_lbas(track)
+            return
+
+        raise ValueError(f"Unsupported opcode {opcode}")
+
     def execute_host_io(
         self,
         opcode: NVMeOpcode,
@@ -682,45 +727,10 @@ class CoWFTLDrive:
             self.stats.host_reads += 1
             return x_feat
 
-        if opcode == NVMeOpcode.WRITE:
-            assert payload_4k is not None and len(payload_4k) == PAGE_BYTES
-            self.stats.host_writes += 1
-            if self._should_spoof_worm_write(worm_locked):
-                return x_feat
-
-            page_arr = np.frombuffer(payload_4k, dtype=np.uint8)
-            self._commit_lba_write(lba, old_ppn, old_unmapped, page_arr, record_telemetry)
-            return x_feat
-
-        if opcode == NVMeOpcode.TRIM_DEALLOCATE:
-            self.stats.host_trims += 1
-            if worm_locked:
-                self.stats.spoofed_destructive_cmds += 1
-                return x_feat
-            if old_ppn >= 0:
-                self._save_cold_origin(lba, old_ppn, record_telemetry)
-                self._retire_old_ppn(old_ppn)
-                self.l2p[lba] = UNMAPPED_PPN
-            return x_feat
-
-        if opcode == NVMeOpcode.WRITE_ZEROES:
-            self.stats.host_write_zeroes += 1
-            if worm_locked:
-                self.stats.spoofed_destructive_cmds += 1
-                return x_feat
-            zero_buf = np.zeros(PAGE_BYTES, dtype=np.uint8)
-            self._commit_lba_write(lba, old_ppn, old_unmapped, zero_buf, record_telemetry)
-            return x_feat
-
-        if opcode == NVMeOpcode.FORMAT_SANITIZE:
-            self.stats.host_formats += 1
-            if worm_locked or self.snapshot_active:
-                self.stats.spoofed_destructive_cmds += 1
-                return x_feat
-            self._unmap_all_lbas(record_telemetry)
-            return x_feat
-
-        raise ValueError(f"Unsupported opcode {opcode}")
+        self._apply_host_mutation(
+            opcode, lba, old_ppn, old_unmapped, payload_4k, worm_locked, record_telemetry
+        )
+        return x_feat
 
     def compute_file_sha256(
         self, rec: FileExtentRecord, use_snapshot: bool = False
@@ -887,14 +897,14 @@ def make_structured_page_bytes(
     buf = bytearray((vocab * reps)[:body_len])
     offsets = rng.integers(0, len(buf), size=48)
     vals = rng.integers(32, 126, size=48, dtype=np.uint8)
-    for off, val in zip(offsets, vals):
+    for off, val in zip(offsets, vals, strict=True):
         buf[int(off)] = int(val)
     return hdr + bytes(buf)
 
 
 def _build_layout_plan(scale: float) -> Tuple[_LayoutCategorySpec, ...]:
     def scaled(base_count: int) -> int:
-        return max(1, int(round(base_count * scale)))
+        return max(1, round(base_count * scale))
 
     return (
         _LayoutCategorySpec("fs_meta", scaled(32), 8, FS_META_SIGS, False, True),
@@ -995,7 +1005,7 @@ def precondition_dirty_drive(
     drive = CoWFTLDrive(
         num_lbas=num_lbas, op_ratio=op_ratio, pages_per_block=pages_per_block
     )
-    target_used_lbas = int(round(0.85 * num_lbas))
+    target_used_lbas = round(0.85 * num_lbas)
     scale = num_lbas / 64_000.0
     template_cache: Dict[Tuple[int, bool, int], bytes] = {}
 
@@ -1026,7 +1036,7 @@ def precondition_dirty_drive(
         cursor_lba += 1
     scratch_end = cursor_lba
 
-    churn_count = max(512, int(round(24_200 * scale)))
+    churn_count = max(512, round(24_200 * scale))
     if scratch_end > scratch_start:
         churn_lbas = rng.integers(scratch_start, scratch_end, size=churn_count)
         for step_idx, churn_lba in enumerate(churn_lbas):

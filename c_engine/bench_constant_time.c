@@ -182,23 +182,12 @@ static void fill_row_neg_ones(int8_t *row) {
     }
 }
 
-static void encode_cold_read_row(int8_t *row, const uint8_t *old_hdr, uint32_t lba) {
-    fill_row_neg_ones(row);
-    encode_bytes_bipolar(old_hdr, row);
-    encode_bytes_bipolar(old_hdr, row + NEW_HDR_BIT_OFFSET);
-
-    row[FEAT_ENT_OLD_30] = 1;
-    row[FEAT_ENT_NEW_30] = 1;
-    row[FEAT_IS_READ] = 1;
-    set_lba_hash(lba, row + FEAT_LBA_HASH);
-
-    row[FEAT_OLD_REPEAT] = 1;
-    row[FEAT_COLD_A] = 1;
-    row[FEAT_COLD_B] = 1;
-}
-
-static void encode_benign_write_row(
-    int8_t *row, const uint8_t *old_hdr, const uint8_t *new_hdr, uint32_t lba
+static void encode_structured_row(
+    int8_t *row,
+    const uint8_t *old_hdr,
+    const uint8_t *new_hdr,
+    uint32_t lba,
+    uint32_t opcode_col
 ) {
     fill_row_neg_ones(row);
     encode_bytes_bipolar(old_hdr, row);
@@ -206,7 +195,7 @@ static void encode_benign_write_row(
 
     row[FEAT_ENT_OLD_30] = 1;
     row[FEAT_ENT_NEW_30] = 1;
-    row[FEAT_IS_WRITE] = 1;
+    row[opcode_col] = 1;
     set_lba_hash(lba, row + FEAT_LBA_HASH);
 
     row[FEAT_OLD_REPEAT] = 1;
@@ -239,9 +228,7 @@ static void encode_attack_write_row(
     row[FEAT_COLD_B] = 1;
 }
 
-static void build_profiles(int8_t *win_idle, int8_t *win_db, int8_t *win_attack) {
-    uint32_t rng = 0xC0FFEE42u;
-
+static void fill_idle_profile(int8_t *win_idle) {
     for (size_t step = 0u; step < SSD_GUARD_SEQ_LEN; ++step) {
         int8_t *row = win_idle + (step * SSD_GUARD_D_IN);
         for (size_t idx = 0u; idx < TELEM_BIT_OFFSET; ++idx) {
@@ -252,41 +239,56 @@ static void build_profiles(int8_t *win_idle, int8_t *win_db, int8_t *win_attack)
         }
         row[FEAT_OLD_ERASED] = 1;
     }
+}
 
-    for (size_t pair = 0u; pair < BENCH_PAIR_COUNT; ++pair) {
-        uint8_t old_hdr[HEADER_LEN_BYTES];
-        uint8_t new_hdr[HEADER_LEN_BYTES];
-        build_sqlite_header(old_hdr, &rng);
-        build_sqlite_header(new_hdr, &rng);
-        uint32_t lba = 1000u + (uint32_t)(pair * 4u);
-
-        int8_t *read_row = win_db + ((2u * pair) * SSD_GUARD_D_IN);
-        int8_t *write_row = win_db + (((2u * pair) + 1u) * SSD_GUARD_D_IN);
-        encode_cold_read_row(read_row, old_hdr, lba);
-        encode_benign_write_row(write_row, old_hdr, new_hdr, lba);
+static void build_victim_header_by_slot(
+    size_t pair_idx, uint8_t *old_hdr, uint32_t *rng
+) {
+    size_t fmt_slot = pair_idx % 3u;
+    if (fmt_slot == 0u) {
+        build_ntfs_header(old_hdr, rng);
+        return;
     }
+    if (fmt_slot == 1u) {
+        build_sqlite_header(old_hdr, rng);
+        return;
+    }
+    build_pdf_header(old_hdr, rng);
+}
+
+static void fill_rmw_pair_profile(
+    int8_t *win_buf, uint32_t *rng, uint32_t base_lba, int is_attack
+) {
+    uint8_t old_hdr[HEADER_LEN_BYTES];
+    uint8_t new_hdr[HEADER_LEN_BYTES];
 
     for (size_t pair = 0u; pair < BENCH_PAIR_COUNT; ++pair) {
-        uint8_t old_hdr[HEADER_LEN_BYTES];
-        uint8_t enc_hdr[HEADER_LEN_BYTES];
-        if ((pair % 3u) == 0u) {
-            build_ntfs_header(old_hdr, &rng);
-        } else if ((pair % 3u) == 1u) {
-            build_sqlite_header(old_hdr, &rng);
-        } else {
-            build_pdf_header(old_hdr, &rng);
+        uint32_t lba = base_lba + (uint32_t)(pair * 4u);
+        int8_t *read_row = win_buf + ((2u * pair) * SSD_GUARD_D_IN);
+        int8_t *write_row = read_row + SSD_GUARD_D_IN;
+
+        if (!is_attack) {
+            build_sqlite_header(old_hdr, rng);
+            build_sqlite_header(new_hdr, rng);
+            encode_structured_row(read_row, old_hdr, old_hdr, lba, FEAT_IS_READ);
+            encode_structured_row(write_row, old_hdr, new_hdr, lba, FEAT_IS_WRITE);
+            continue;
         }
 
+        build_victim_header_by_slot(pair, old_hdr, rng);
         for (size_t idx = 0u; idx < HEADER_LEN_BYTES; ++idx) {
-            enc_hdr[idx] = (uint8_t)(xorshift32(&rng) & 0xFFu);
+            new_hdr[idx] = (uint8_t)(xorshift32(rng) & 0xFFu);
         }
-        uint32_t lba = 4000u + (uint32_t)(pair * 4u);
-
-        int8_t *read_row = win_attack + ((2u * pair) * SSD_GUARD_D_IN);
-        int8_t *write_row = win_attack + (((2u * pair) + 1u) * SSD_GUARD_D_IN);
-        encode_cold_read_row(read_row, old_hdr, lba);
-        encode_attack_write_row(write_row, old_hdr, enc_hdr, lba);
+        encode_structured_row(read_row, old_hdr, old_hdr, lba, FEAT_IS_READ);
+        encode_attack_write_row(write_row, old_hdr, new_hdr, lba);
     }
+}
+
+static void build_profiles(int8_t *win_idle, int8_t *win_db, int8_t *win_attack) {
+    uint32_t rng = 0xC0FFEE42u;
+    fill_idle_profile(win_idle);
+    fill_rmw_pair_profile(win_db, &rng, 1000u, 0);
+    fill_rmw_pair_profile(win_attack, &rng, 4000u, 1);
 }
 
 static int cmp_u64(const void *lhs, const void *rhs) {

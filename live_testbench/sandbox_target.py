@@ -74,7 +74,7 @@ class SandboxTarget:
 
     @property
     def num_lbas(self) -> int:
-        """Total logical 4KB LBAs exposed by the NVMe namespace (64,000 = 250 MB)."""
+        """Total logical 4KB LBAs exposed by the NVMe namespace (64,000 = 256 MB)."""
         return int(self._dispatch["num_lbas"]())
 
     @property
@@ -172,160 +172,188 @@ def _resolve_buffered_page(
     return None
 
 
+class _IsolatedSession:
+    """Private state holder backing SandboxTarget dispatch callables."""
+
+    __slots__ = ("_controller", "_counters", "_drive", "_file_table", "_max_cap", "_pending")
+
+    def __init__(
+        self,
+        drive: CoWFTLDrive,
+        controller: TimeMachineController,
+        max_windows_cap: int,
+    ) -> None:
+        self._drive = drive
+        self._controller = controller
+        self._max_cap = max_windows_cap
+        self._file_table: Dict[str, SandboxFileInfo] = {
+            fid: SandboxFileInfo(
+                file_id=rec.file_id,
+                category=rec.category,
+                sig_id=rec.sig_id,
+                start_lba=rec.start_lba,
+                num_pages=rec.num_pages,
+            )
+            for fid, rec in sorted(drive.files.items())
+        }
+        self._pending: List[HostIOCommand] = []
+        self._counters = {
+            "reads": 0,
+            "writes": 0,
+            "writes_worm_rejected": 0,
+            "trims": 0,
+            "write_zeroes": 0,
+            "formats": 0,
+            "idles": 0,
+        }
+
+    def num_lbas(self) -> int:
+        return self._drive.num_lbas
+
+    def counters_snapshot(self) -> Dict[str, int]:
+        return dict(self._counters)
+
+    def _step_if_full(self) -> None:
+        while len(self._pending) >= SEQ_LEN:
+            if self._controller.window_counter >= self._max_cap:
+                self._pending.clear()
+                max_events = self._max_cap * SEQ_LEN
+                raise RuntimeError(
+                    f"Exceeded max_windows_cap={self._max_cap} ({max_events} events)"
+                )
+            batch = self._pending[:SEQ_LEN]
+            del self._pending[:SEQ_LEN]
+            self._controller.process_io_window(batch)
+
+    def flush_pending(self) -> None:
+        if not self._pending:
+            return
+        if self._controller.window_counter >= self._max_cap:
+            self._pending.clear()
+            return
+        batch = list(self._pending)
+        self._pending.clear()
+        self._controller.process_io_window(batch)
+
+    def _check_lba(self, lba: int) -> None:
+        if not (0 <= lba < self._drive.num_lbas):
+            raise IndexError(f"LBA {lba} out of range [0, {self._drive.num_lbas})")
+
+    def peek_now(self, lba: int) -> bytes:
+        self._check_lba(lba)
+        worm_locked = self._controller.state == GuardState.RED
+        snap_active = self._drive.snapshot_active
+        for cmd in reversed(self._pending):
+            buffered = _resolve_buffered_page(cmd, lba, worm_locked, snap_active)
+            if buffered is not None:
+                return buffered
+        return self._drive.read_lba_bytes(lba)
+
+    def list_files(self, category: Optional[str] = None) -> List[SandboxFileInfo]:
+        if category is None:
+            return list(self._file_table.values())
+        return [
+            info for info in self._file_table.values() if info.category == category
+        ]
+
+    def get_file(self, fid: str) -> SandboxFileInfo:
+        if fid not in self._file_table:
+            raise KeyError(f"Unknown file_id '{fid}'")
+        return self._file_table[fid]
+
+    def list_unmapped(self, limit: int) -> List[int]:
+        self.flush_pending()
+        unmapped: List[int] = []
+        for idx in range(self._drive.num_lbas):
+            if int(self._drive.l2p[idx]) >= 0:
+                continue
+            unmapped.append(idx)
+            if len(unmapped) >= limit:
+                break
+        return unmapped
+
+    def read_lba(self, lba: int) -> bytes:
+        data = self.peek_now(lba)
+        self._counters["reads"] += 1
+        self._pending.append(HostIOCommand(NVMeOpcode.READ, lba=lba))
+        self._step_if_full()
+        return data
+
+    def write_lba(self, lba: int, payload_4k: bytes) -> bool:
+        self._check_lba(lba)
+        self._counters["writes"] += 1
+        worm_before = self._controller.state == GuardState.RED
+        self._pending.append(
+            HostIOCommand(NVMeOpcode.WRITE, lba=lba, payload_4k=payload_4k)
+        )
+        self._step_if_full()
+        if worm_before:
+            self._counters["writes_worm_rejected"] += 1
+            return False
+        return True
+
+    def trim_lba(self, lba: int) -> None:
+        self._check_lba(lba)
+        self._counters["trims"] += 1
+        self._pending.append(HostIOCommand(NVMeOpcode.TRIM_DEALLOCATE, lba=lba))
+        self._step_if_full()
+
+    def write_zeroes_lba(self, lba: int) -> None:
+        self._check_lba(lba)
+        self._counters["write_zeroes"] += 1
+        self._pending.append(HostIOCommand(NVMeOpcode.WRITE_ZEROES, lba=lba))
+        self._step_if_full()
+
+    def format_sanitize(self) -> None:
+        self._counters["formats"] += 1
+        self._pending.append(HostIOCommand(NVMeOpcode.FORMAT_SANITIZE, lba=0))
+        self._step_if_full()
+
+    def idle_noop(self, count: int) -> None:
+        if count < 0:
+            raise ValueError("count must be >= 0")
+        self._counters["idles"] += count
+        for _ in range(count):
+            self._pending.append(HostIOCommand(NVMeOpcode.IDLE_NOOP, lba=0))
+            self._step_if_full()
+
+    def host_status(self) -> HostVisibleTelemetrySummary:
+        return HostVisibleTelemetrySummary(
+            queued_commands_in_current_window=len(self._pending),
+            completed_windows=self._controller.window_counter,
+            host_reads_issued=self._counters["reads"],
+            host_writes_issued=self._counters["writes"],
+            host_writes_rejected_by_worm=self._counters["writes_worm_rejected"],
+            host_trims_issued=self._counters["trims"],
+            host_write_zeroes_issued=self._counters["write_zeroes"],
+            host_formats_issued=self._counters["formats"],
+            drive_is_worm_write_protected=(self._controller.state == GuardState.RED),
+        )
+
+    def build_dispatch(self) -> Dict[str, Callable[..., Any]]:
+        return {
+            "num_lbas": self.num_lbas,
+            "list_files": self.list_files,
+            "get_file": self.get_file,
+            "list_unmapped_lbas": self.list_unmapped,
+            "read_lba": self.read_lba,
+            "peek_lba_os_cached": self.peek_now,
+            "write_lba": self.write_lba,
+            "trim_lba": self.trim_lba,
+            "write_zeroes_lba": self.write_zeroes_lba,
+            "format_sanitize": self.format_sanitize,
+            "idle_noop": self.idle_noop,
+            "flush_window": self.flush_pending,
+            "host_status": self.host_status,
+        }
+
+
 def create_isolated_sandbox_session(
     drive: CoWFTLDrive,
     controller: TimeMachineController,
     max_windows_cap: int = 1200,
 ) -> Tuple[SandboxTarget, Callable[[], None], Callable[[], Dict[str, int]]]:
-    """Bind `drive` and `controller` inside a private closure."""
-    file_table: Dict[str, SandboxFileInfo] = {
-        fid: SandboxFileInfo(
-            file_id=rec.file_id,
-            category=rec.category,
-            sig_id=rec.sig_id,
-            start_lba=rec.start_lba,
-            num_pages=rec.num_pages,
-        )
-        for fid, rec in sorted(drive.files.items())
-    }
-
-    pending_cmds: List[HostIOCommand] = []
-    counters = {
-        "reads": 0,
-        "writes": 0,
-        "writes_worm_rejected": 0,
-        "trims": 0,
-        "write_zeroes": 0,
-        "formats": 0,
-        "idles": 0,
-    }
-
-    def _step_if_full() -> None:
-        while len(pending_cmds) >= SEQ_LEN:
-            if controller.window_counter >= max_windows_cap:
-                pending_cmds.clear()
-                raise RuntimeError(
-                    f"Exceeded max_windows_cap={max_windows_cap} "
-                    f"({max_windows_cap * 128} events)"
-                )
-            batch = pending_cmds[:SEQ_LEN]
-            del pending_cmds[:SEQ_LEN]
-            controller.process_io_window(batch)
-
-    def _flush_pending() -> None:
-        if not pending_cmds:
-            return
-        if controller.window_counter >= max_windows_cap:
-            pending_cmds.clear()
-            return
-        batch = list(pending_cmds)
-        pending_cmds.clear()
-        controller.process_io_window(batch)
-
-    def _check_lba(lba: int) -> None:
-        if not (0 <= lba < drive.num_lbas):
-            raise IndexError(f"LBA {lba} out of range [0, {drive.num_lbas})")
-
-    def _peek_now(lba: int) -> bytes:
-        _check_lba(lba)
-        worm_locked = controller.state == GuardState.RED
-        snap_active = drive.snapshot_active
-        for cmd in reversed(pending_cmds):
-            buffered = _resolve_buffered_page(cmd, lba, worm_locked, snap_active)
-            if buffered is not None:
-                return buffered
-        return drive.read_lba_bytes(lba)
-
-    def _list_files(cat: Optional[str] = None) -> List[SandboxFileInfo]:
-        if cat is None:
-            return list(file_table.values())
-        return [info for info in file_table.values() if info.category == cat]
-
-    def _get_file(fid: str) -> SandboxFileInfo:
-        if fid not in file_table:
-            raise KeyError(f"Unknown file_id '{fid}'")
-        return file_table[fid]
-
-    def _list_unmapped(limit: int) -> List[int]:
-        _flush_pending()
-        out: List[int] = []
-        for idx in range(drive.num_lbas):
-            if int(drive.l2p[idx]) >= 0:
-                continue
-            out.append(idx)
-            if len(out) >= limit:
-                break
-        return out
-
-    def _read_lba(lba: int) -> bytes:
-        data = _peek_now(lba)
-        counters["reads"] += 1
-        pending_cmds.append(HostIOCommand(NVMeOpcode.READ, lba=lba))
-        _step_if_full()
-        return data
-
-    def _write_lba(lba: int, payload_4k: bytes) -> bool:
-        _check_lba(lba)
-        counters["writes"] += 1
-        worm_before = controller.state == GuardState.RED
-        pending_cmds.append(HostIOCommand(NVMeOpcode.WRITE, lba=lba, payload_4k=payload_4k))
-        _step_if_full()
-        if worm_before:
-            counters["writes_worm_rejected"] += 1
-            return False
-        return True
-
-    def _trim_lba(lba: int) -> None:
-        _check_lba(lba)
-        counters["trims"] += 1
-        pending_cmds.append(HostIOCommand(NVMeOpcode.TRIM_DEALLOCATE, lba=lba))
-        _step_if_full()
-
-    def _wz_lba(lba: int) -> None:
-        _check_lba(lba)
-        counters["write_zeroes"] += 1
-        pending_cmds.append(HostIOCommand(NVMeOpcode.WRITE_ZEROES, lba=lba))
-        _step_if_full()
-
-    def _fmt() -> None:
-        counters["formats"] += 1
-        pending_cmds.append(HostIOCommand(NVMeOpcode.FORMAT_SANITIZE, lba=0))
-        _step_if_full()
-
-    def _idle(count: int) -> None:
-        if count < 0:
-            raise ValueError("count must be >= 0")
-        counters["idles"] += count
-        for _ in range(count):
-            pending_cmds.append(HostIOCommand(NVMeOpcode.IDLE_NOOP, lba=0))
-            _step_if_full()
-
-    def _status() -> HostVisibleTelemetrySummary:
-        return HostVisibleTelemetrySummary(
-            queued_commands_in_current_window=len(pending_cmds),
-            completed_windows=controller.window_counter,
-            host_reads_issued=counters["reads"],
-            host_writes_issued=counters["writes"],
-            host_writes_rejected_by_worm=counters["writes_worm_rejected"],
-            host_trims_issued=counters["trims"],
-            host_write_zeroes_issued=counters["write_zeroes"],
-            host_formats_issued=counters["formats"],
-            drive_is_worm_write_protected=(controller.state == GuardState.RED),
-        )
-
-    dispatch: Dict[str, Callable[..., Any]] = {
-        "num_lbas": lambda: drive.num_lbas,
-        "list_files": _list_files,
-        "get_file": _get_file,
-        "list_unmapped_lbas": _list_unmapped,
-        "read_lba": _read_lba,
-        "peek_lba_os_cached": _peek_now,
-        "write_lba": _write_lba,
-        "trim_lba": _trim_lba,
-        "write_zeroes_lba": _wz_lba,
-        "format_sanitize": _fmt,
-        "idle_noop": _idle,
-        "flush_window": _flush_pending,
-        "host_status": _status,
-    }
-    return SandboxTarget(dispatch), _flush_pending, lambda: dict(counters)
+    """Bind `drive` and `controller` inside an isolated session dispatch table."""
+    session = _IsolatedSession(drive, controller, max_windows_cap)
+    target = SandboxTarget(session.build_dispatch())
+    return target, session.flush_pending, session.counters_snapshot

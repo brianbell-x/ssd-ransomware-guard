@@ -81,7 +81,7 @@ class SsdGuardCtx(ctypes.Structure):
 
 
 class SsdGuardResult(ctypes.Structure):
-    """Exact ABI mirror of `typedef struct ssd_guard_result` in `c_engine/ssd_guard.h`."""
+    """Exact ABI mirror of `typedef struct ssd_guard_result` in `ssd_guard.h`."""
 
     _fields_ = [
         ("logits", ctypes.c_int32 * L4_OUT),
@@ -104,7 +104,9 @@ def _try_gcc_windows_dll(
 ) -> Optional[Path]:
     for candidate in candidates:
         cmd = [cc_bin, *_GCC_C11_FLAGS, "-o", str(candidate), str(c_src)]
-        proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True)
+        proc = subprocess.run(
+            cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, check=False
+        )
         if proc.returncode == 0:
             return candidate
     return None
@@ -131,7 +133,12 @@ def _build_msvc_windows_dll(
             f'/Fe:"{candidate}" /Fo:"{obj_path}"'
         )
         proc = subprocess.run(
-            cmd, shell=True, cwd=str(REPO_ROOT), capture_output=True, text=True
+            cmd,
+            shell=True,
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
         )
         if proc.returncode == 0:
             return candidate
@@ -143,7 +150,7 @@ def _build_msvc_windows_dll(
 
 
 def _build_windows_dll_if_needed(dll_path: Path) -> Path:
-    """Build `ssd_guard.dll` natively on Windows via GCC/Clang (-O3) or MSVC BuildTools."""
+    """Build `ssd_guard.dll` natively via GCC/Clang (-O3) or MSVC BuildTools."""
     c_src = C_ENGINE_DIR / "ssd_guard.c"
     sources = (c_src, C_ENGINE_DIR / "weights_blob.h", C_ENGINE_DIR / "ssd_guard.h")
     if _is_dll_fresh(dll_path, sources):
@@ -289,8 +296,7 @@ class CSsdGuardEngine:
         if handle:
             ctypes.windll.kernel32.FreeLibrary(ctypes.c_void_p(handle))
 
-    def infer_fast(self, x_win: np.ndarray, update_state: bool = True) -> SsdGuardResult:
-        """Run C inference returning the 8 logits and calibrated u16 probability."""
+    def _run_c_window(self, x_win: np.ndarray, update_carry: bool) -> SsdGuardResult:
         x_contig = np.ascontiguousarray(x_win, dtype=np.int8)
         assert x_contig.shape == (SEQ_LEN, D_IN)
 
@@ -299,31 +305,28 @@ class CSsdGuardEngine:
         self.lib.ssd_guard_infer_window(
             ctypes.byref(self.ctx),
             x_ptr,
-            bool(update_state),
+            bool(update_carry),
             ctypes.byref(result),
         )
         return result
 
-    def forward_window(self, x_win: np.ndarray, update_state: bool = True) -> ForwardTrace:
-        """Run C11 inference and extract every internal layer tensor into a ForwardTrace."""
-        x_contig = np.ascontiguousarray(x_win, dtype=np.int8)
-        assert x_contig.shape == (SEQ_LEN, D_IN)
+    def infer_fast(
+        self, x_win: np.ndarray, update_state: bool = True
+    ) -> SsdGuardResult:
+        """Run C inference returning the 8 logits and calibrated u16 probability."""
+        return self._run_c_window(x_win, update_carry=update_state)
 
+    def forward_window(
+        self, x_win: np.ndarray, update_state: bool = True
+    ) -> ForwardTrace:
+        """Run C11 inference and extract internal layer tensors into ForwardTrace."""
         saved_carry = np.ctypeslib.as_array(self.ctx.carry).copy()
-        result = SsdGuardResult()
-        x_ptr = x_contig.ctypes.data_as(ctypes.POINTER(ctypes.c_int8))
-
-        self.lib.ssd_guard_infer_window(
-            ctypes.byref(self.ctx), x_ptr, True, ctypes.byref(result)
-        )
+        result = self._run_c_window(x_win, update_carry=True)
         carry_out = np.ctypeslib.as_array(self.ctx.carry).copy()
 
         if not update_state:
             np.ctypeslib.as_array(self.ctx.carry)[:] = saved_carry
-            res_frozen = SsdGuardResult()
-            self.lib.ssd_guard_infer_window(
-                ctypes.byref(self.ctx), x_ptr, False, ctypes.byref(res_frozen)
-            )
+            res_frozen = self._run_c_window(x_win, update_carry=False)
             assert np.array_equal(np.ctypeslib.as_array(self.ctx.carry), saved_carry)
             assert int(res_frozen.prob_attack_u16) == int(result.prob_attack_u16)
 

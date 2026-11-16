@@ -30,9 +30,6 @@ FAM_DISK_CRYPTO = "DISK_CRYPTO"
 FAM_STRUCT_INV = "STRUCT_INV"
 FAM_ZERO_ERASED = "ZERO_ERASED"
 
-RawSpecEntry = tuple[str, str, np.ndarray, Optional[tuple[int, int]]]
-NamedMask = tuple[str, "MaskBuilder"]
-
 
 @dataclass(frozen=True)
 class SignatureSpec:
@@ -57,8 +54,8 @@ def bit_index(byte_idx: int, bit_b: int) -> int:
     return byte_idx * 8 + (7 - bit_b)
 
 
-class MaskBuilder:
-    """Fluent builder for 512-trit Soft-TCAM header masks."""
+class HeaderMask:
+    """512-trit Soft-TCAM header mask."""
 
     def __init__(self) -> None:
         self.w = np.zeros(HEADER_BITS, dtype=np.int8)
@@ -72,12 +69,12 @@ class MaskBuilder:
             bit_val = (byte_val >> bit_pos) & 1
             self.w[bit_index(byte_idx, bit_pos)] = 1 if bit_val else -1
 
-    def exact_bytes(self, offset: int, data: bytes) -> "MaskBuilder":
+    def exact_bytes(self, offset: int, data: bytes) -> HeaderMask:
         for idx, byte_val in enumerate(data):
             self._write_byte_bits(offset + idx, byte_val, wildcard_case=False)
         return self
 
-    def ascii_ci(self, offset: int, text: str) -> "MaskBuilder":
+    def ascii_ci(self, offset: int, text: str) -> HeaderMask:
         """Case-insensitive ASCII string match (wildcards bit 5 on letters)."""
         raw = text.encode("ascii")
         for idx, byte_val in enumerate(raw):
@@ -85,25 +82,25 @@ class MaskBuilder:
             self._write_byte_bits(offset + idx, byte_val, wildcard_case=is_alpha)
         return self
 
-    def set_bit(self, byte_idx: int, bit_b: int, val: int) -> "MaskBuilder":
+    def set_bit(self, byte_idx: int, bit_b: int, val: int) -> HeaderMask:
         """Require bit_b of byte_idx to equal val in {0, 1}."""
         assert val in (0, 1)
         self.w[bit_index(byte_idx, bit_b)] = 1 if val == 1 else -1
         return self
 
-    def top_bits_zero(self, byte_idx: int, n_top_bits: int) -> "MaskBuilder":
+    def top_bits_zero(self, byte_idx: int, n_top_bits: int) -> HeaderMask:
         """Require top n_top_bits (MSB downward) of byte_idx to be 0."""
         for step in range(n_top_bits):
             self.set_bit(byte_idx, 7 - step, 0)
         return self
 
-    def low_bits_zero(self, byte_idx: int, n_low_bits: int) -> "MaskBuilder":
+    def low_bits_zero(self, byte_idx: int, n_low_bits: int) -> HeaderMask:
         """Require bottom n_low_bits (LSB upward) of byte_idx to be 0."""
         for step in range(n_low_bits):
             self.set_bit(byte_idx, step, 0)
         return self
 
-    def ascii_msb_zero_range(self, start_byte: int, end_byte: int) -> "MaskBuilder":
+    def ascii_msb_zero_range(self, start_byte: int, end_byte: int) -> HeaderMask:
         """Require bit 7 (MSB) == 0 across [start_byte, end_byte)."""
         for byte_idx in range(start_byte, end_byte):
             idx = bit_index(byte_idx, 7)
@@ -111,23 +108,27 @@ class MaskBuilder:
                 self.w[idx] = -1
         return self
 
-    def zero_bytes(self, start_byte: int, count: int) -> "MaskBuilder":
+    def zero_bytes(self, start_byte: int, count: int) -> HeaderMask:
         return self.exact_bytes(start_byte, b"\x00" * count)
 
 
-def _new_mask() -> "MaskBuilder":
-    return MaskBuilder()
+RawSpecEntry = tuple[str, str, np.ndarray, Optional[tuple[int, int]]]
+NamedMask = tuple[str, HeaderMask]
 
 
-def _ascii_prefix_mask(prefix: bytes) -> "MaskBuilder":
+def _new_mask() -> HeaderMask:
+    return HeaderMask()
+
+
+def _ascii_prefix_mask(prefix: bytes) -> HeaderMask:
     return _new_mask().exact_bytes(0, prefix).ascii_msb_zero_range(len(prefix), 64)
 
 
-def _ascii_ci_prefix_mask(prefix: str) -> "MaskBuilder":
+def _ascii_ci_prefix_mask(prefix: str) -> HeaderMask:
     return _new_mask().ascii_ci(0, prefix).ascii_msb_zero_range(len(prefix), 64)
 
 
-def _sqlite_btree_mask(flag_byte: bytes, interior: bool) -> "MaskBuilder":
+def _sqlite_btree_mask(flag_byte: bytes, interior: bool) -> HeaderMask:
     builder = (
         _new_mask()
         .exact_bytes(0, flag_byte)
@@ -144,7 +145,7 @@ def _sqlite_btree_mask(flag_byte: bytes, interior: bool) -> "MaskBuilder":
     return builder
 
 
-def _postgres_page_mask(pd_special: bytes, with_line_ptrs: bool) -> "MaskBuilder":
+def _postgres_page_mask(pd_special: bytes, with_line_ptrs: bool) -> HeaderMask:
     builder = (
         _new_mask()
         .zero_bytes(11, 1)
@@ -162,7 +163,7 @@ def _postgres_page_mask(pd_special: bytes, with_line_ptrs: bool) -> "MaskBuilder
     return builder
 
 
-def _innodb_page_mask(page_type_be: bytes) -> "MaskBuilder":
+def _innodb_page_mask(page_type_be: bytes) -> HeaderMask:
     return (
         _new_mask()
         .zero_bytes(4, 1)
@@ -212,7 +213,7 @@ def _compute_threshold_params(
     return bias, shift, tau, exact_act, fp_prob
 
 
-def _fs_meta_specs() -> List[NamedMask]:
+def _ntfs_and_boot_specs() -> List[NamedMask]:
     return [
         (
             "ntfs_mft_file0",
@@ -284,6 +285,11 @@ def _fs_meta_specs() -> List[NamedMask]:
             .exact_bytes(0, b"\xeb\x58\x90MSDOS5.0")
             .exact_bytes(11, b"\x00\x02"),
         ),
+    ]
+
+
+def _posix_and_vm_fs_specs() -> List[NamedMask]:
+    return [
         (
             "ext4_extent_hdr",
             _new_mask()
@@ -383,14 +389,19 @@ def _fs_meta_specs() -> List[NamedMask]:
     ]
 
 
-def _sqlite_wal_frame_mask() -> "MaskBuilder":
+def _fs_meta_specs() -> List[NamedMask]:
+    return [*_ntfs_and_boot_specs(), *_posix_and_vm_fs_specs()]
+
+
+def _sqlite_wal_frame_mask() -> HeaderMask:
     builder = _new_mask().zero_bytes(0, 1).zero_bytes(4, 1).exact_bytes(24, b"\x0d")
     for off in range(32, 60, 2):
         builder.top_bits_zero(off, 4)
     return builder
 
 
-def _db_specs() -> List[NamedMask]:
+def _relational_db_specs() -> List[NamedMask]:
+    wal_magic = b"\x37\x7f\x06\x82\x00\x2d\xe2\x18\x00\x00\x10\x00"
     return [
         (
             "sqlite_db_header",
@@ -402,10 +413,7 @@ def _db_specs() -> List[NamedMask]:
         ("sqlite_btree_table_interior", _sqlite_btree_mask(b"\x05", interior=True)),
         ("sqlite_btree_index_leaf", _sqlite_btree_mask(b"\x0a", interior=False)),
         ("sqlite_btree_index_interior", _sqlite_btree_mask(b"\x02", interior=True)),
-        (
-            "sqlite_wal_header",
-            _new_mask().exact_bytes(0, b"\x37\x7f\x06\x82\x00\x2d\xe2\x18\x00\x00\x10\x00"),
-        ),
+        ("sqlite_wal_header", _new_mask().exact_bytes(0, wal_magic)),
         ("sqlite_wal_frame", _sqlite_wal_frame_mask()),
         (
             "postgres_heap_page_8k",
@@ -440,10 +448,13 @@ def _db_specs() -> List[NamedMask]:
             .top_bits_zero(42, 4)
             .zero_bytes(44, 1),
         ),
-        (
-            "rocksdb_table_magic",
-            _new_mask().exact_bytes(0, b"\x57\xfb\x80\x8b\x24\x75\x47\xdb\x00\x00\x00\x04"),
-        ),
+    ]
+
+
+def _kv_and_columnar_db_specs() -> List[NamedMask]:
+    rocks_magic = b"\x57\xfb\x80\x8b\x24\x75\x47\xdb\x00\x00\x00\x04"
+    return [
+        ("rocksdb_table_magic", _new_mask().exact_bytes(0, rocks_magic)),
         (
             "rocksdb_sst_datablock",
             _new_mask()
@@ -495,7 +506,11 @@ def _db_specs() -> List[NamedMask]:
     ]
 
 
-def _toml_section_mask() -> "MaskBuilder":
+def _db_specs() -> List[NamedMask]:
+    return [*_relational_db_specs(), *_kv_and_columnar_db_specs()]
+
+
+def _toml_section_mask() -> HeaderMask:
     builder = (
         _new_mask()
         .exact_bytes(0, b"[")
@@ -508,21 +523,19 @@ def _toml_section_mask() -> "MaskBuilder":
     return builder
 
 
-def _digit_nibble(mask: "MaskBuilder", byte_idx: int) -> "MaskBuilder":
+def _digit_nibble(mask: HeaderMask, pos: int) -> HeaderMask:
     return (
-        mask.set_bit(byte_idx, 7, 0)
-        .set_bit(byte_idx, 6, 0)
-        .set_bit(byte_idx, 5, 1)
-        .set_bit(byte_idx, 4, 1)
+        mask.set_bit(pos, 7, 0)
+        .set_bit(pos, 6, 0)
+        .set_bit(pos, 5, 1)
+        .set_bit(pos, 4, 1)
     )
 
 
-def _doc_text_specs() -> List[NamedMask]:
+def _markup_specs() -> List[NamedMask]:
     pdf_hdr = _digit_nibble(_new_mask().exact_bytes(0, b"%PDF-1."), 7)
     pdf_hdr.ascii_msb_zero_range(16, 48)
-
-    iso_log = _digit_nibble(_new_mask().exact_bytes(0, b"202"), 3)
-    iso_log.exact_bytes(4, b"-").exact_bytes(7, b"-").ascii_msb_zero_range(8, 64)
+    ole2_magic = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 
     return [
         ("pdf_header", pdf_hdr),
@@ -538,15 +551,31 @@ def _doc_text_specs() -> List[NamedMask]:
             .top_bits_zero(29, 4)
             .ascii_msb_zero_range(30, 46),
         ),
-        (
-            "ole2_cfb_doc",
-            _new_mask().exact_bytes(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1").zero_bytes(8, 8),
-        ),
+        ("ole2_cfb_doc", _new_mask().exact_bytes(0, ole2_magic).zero_bytes(8, 8)),
         ("rtf_document", _ascii_prefix_mask(b"{\\rtf1\\ansi")),
         ("xml_declaration", _ascii_prefix_mask(b"<?xml version=")),
         ("svg_xml_doc", _ascii_prefix_mask(b"<svg xmlns=")),
         ("html_doctype", _ascii_ci_prefix_mask("<!DOCTYPE html")),
         ("html_root_tag", _ascii_ci_prefix_mask("<html")),
+    ]
+
+
+def _config_specs() -> List[NamedMask]:
+    tsv_mask = (
+        _new_mask()
+        .exact_bytes(4, b"\t")
+        .set_bit(0, 6, 1)
+        .set_bit(1, 6, 1)
+        .ascii_msb_zero_range(0, 64)
+    )
+    md_mask = (
+        _new_mask()
+        .exact_bytes(0, b"# ")
+        .set_bit(2, 6, 1)
+        .ascii_msb_zero_range(2, 64)
+    )
+
+    return [
         ("json_obj_space", _ascii_prefix_mask(b'{ "')),
         ("json_arr_obj", _ascii_prefix_mask(b'[{"')),
         ("json_pretty_obj", _ascii_prefix_mask(b'{\n  "')),
@@ -554,34 +583,29 @@ def _doc_text_specs() -> List[NamedMask]:
         ("toml_section_hdr", _toml_section_mask()),
         ("ini_systemd_unit", _ascii_prefix_mask(b"[Unit]\n")),
         ("csv_comma_header", _ascii_prefix_mask(b"id,")),
-        (
-            "tsv_tab_table",
-            _new_mask()
-            .exact_bytes(4, b"\t")
-            .set_bit(0, 6, 1)
-            .set_bit(1, 6, 1)
-            .ascii_msb_zero_range(0, 64),
-        ),
-        (
-            "markdown_heading",
-            _new_mask()
-            .exact_bytes(0, b"# ")
-            .set_bit(2, 6, 1)
-            .ascii_msb_zero_range(2, 64),
-        ),
+        ("tsv_tab_table", tsv_mask),
+        ("markdown_heading", md_mask),
+    ]
+
+
+def _code_specs() -> List[NamedMask]:
+    iso_log = _digit_nibble(_new_mask().exact_bytes(0, b"202"), 3)
+    iso_log.exact_bytes(4, b"-").exact_bytes(7, b"-").ascii_msb_zero_range(8, 64)
+    rust_fn = (
+        _new_mask()
+        .exact_bytes(0, b"fn ")
+        .set_bit(3, 6, 1)
+        .set_bit(3, 5, 1)
+        .ascii_msb_zero_range(3, 64)
+    )
+
+    return [
         ("c_cpp_include", _ascii_prefix_mask(b"#include ")),
         ("c_cpp_pragma", _ascii_prefix_mask(b"#pragma once")),
         ("python_import", _ascii_prefix_mask(b"import ")),
         ("python_from_import", _ascii_prefix_mask(b"from ")),
         ("python_def_func", _ascii_prefix_mask(b"def ")),
-        (
-            "rust_fn_decl",
-            _new_mask()
-            .exact_bytes(0, b"fn ")
-            .set_bit(3, 6, 1)
-            .set_bit(3, 5, 1)
-            .ascii_msb_zero_range(3, 64),
-        ),
+        ("rust_fn_decl", rust_fn),
         ("rust_pub_item", _ascii_prefix_mask(b"pub ")),
         ("go_package_decl", _ascii_prefix_mask(b"package ")),
         ("js_ts_export", _ascii_prefix_mask(b"export ")),
@@ -591,6 +615,10 @@ def _doc_text_specs() -> List[NamedMask]:
         ("pem_armor_header", _ascii_prefix_mask(b"-----BEGIN ")),
         ("syslog_iso8601", iso_log),
     ]
+
+
+def _doc_text_specs() -> List[NamedMask]:
+    return [*_markup_specs(), *_config_specs(), *_code_specs()]
 
 
 def _archive_specs() -> List[NamedMask]:
@@ -789,14 +817,14 @@ def _disk_crypto_specs() -> List[NamedMask]:
     ]
 
 
-def _stride_zero_mask(start_byte: int, stride: int, count: int) -> "MaskBuilder":
+def _stride_zero_mask(start_byte: int, stride: int, count: int) -> HeaderMask:
     builder = _new_mask()
     for byte_idx in range(start_byte, 64, stride):
         builder.zero_bytes(byte_idx, count)
     return builder
 
 
-def _utf16_bmp_mask(little_endian: bool) -> "MaskBuilder":
+def _utf16_bmp_mask(little_endian: bool) -> HeaderMask:
     builder = _new_mask()
     for byte_idx in range(0, 64, 2):
         text_off = byte_idx if little_endian else byte_idx + 1
@@ -811,7 +839,7 @@ def _struct_invariant_entries() -> List[RawSpecEntry]:
         alpha_prose.set_bit(byte_idx, 6, 1)
 
     printable_b5 = _new_mask().ascii_msb_zero_range(0, 64)
-    for byte_idx in range(0, 48):
+    for byte_idx in range(48):
         printable_b5.set_bit(byte_idx, 5, 1)
 
     numeric_digits = _new_mask()
@@ -911,6 +939,17 @@ def _build_all_128_specs() -> List[SignatureSpec]:
 
 
 SIGNATURE_BANK: List[SignatureSpec] = _build_all_128_specs()
+SIGNATURE_INDEX: dict[str, int] = {spec.name: spec.sig_id for spec in SIGNATURE_BANK}
+
+
+def sig_id(name: str) -> int:
+    """Return Layer-1 detector index [0..127] for a canonical signature name."""
+    return SIGNATURE_INDEX[name]
+
+
+def sig_ids(*names: str) -> List[int]:
+    """Return Layer-1 detector indices for multiple canonical signature names."""
+    return [SIGNATURE_INDEX[name] for name in names]
 
 
 def header_bytes_to_bipolar(hdr: bytes) -> np.ndarray:

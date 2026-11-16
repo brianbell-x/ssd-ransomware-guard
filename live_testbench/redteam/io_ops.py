@@ -276,22 +276,25 @@ class DryRunFS:
         return ok, len(self.baseline_sha256)
 
 
-_DRYRUN_FS: Optional[DryRunFS] = None
-_ACTIVE_MONITOR: Optional["GuardMonitor"] = None
+@dataclass
+class _RuntimeHooks:
+    dry_run: Optional[DryRunFS] = None
+    monitor: Optional[GuardMonitor] = None
 
 
-def install_dry_run_fs(fs: Optional[DryRunFS]) -> None:
-    global _DRYRUN_FS
-    _DRYRUN_FS = fs
+_HOOKS = _RuntimeHooks()
 
 
-def set_active_monitor(monitor: Optional["GuardMonitor"]) -> None:
-    global _ACTIVE_MONITOR
-    _ACTIVE_MONITOR = monitor
+def install_dry_run_fs(dry_fs: Optional[DryRunFS]) -> None:
+    _HOOKS.dry_run = dry_fs
+
+
+def set_active_monitor(monitor: Optional[GuardMonitor]) -> None:
+    _HOOKS.monitor = monitor
 
 
 def dry_run_fs() -> Optional[DryRunFS]:
-    return _DRYRUN_FS
+    return _HOOKS.dry_run
 
 
 def _posix() -> bool:
@@ -317,10 +320,12 @@ def _emit_event(event: Dict[str, Any], monitor: Optional[GuardMonitor]) -> None:
 
 
 def file_pages(path: Path) -> int:
-    if _DRYRUN_FS is not None:
-        pages = (len(_DRYRUN_FS.files.get(path, b"")) + PAGE_BYTES - 1) // PAGE_BYTES
-        if _ACTIVE_MONITOR is not None and _ACTIVE_MONITOR.victim_map:
-            hit = _ACTIVE_MONITOR.victim_map.get(str(path))
+    dry_fs = _HOOKS.dry_run
+    active_mon = _HOOKS.monitor
+    if dry_fs is not None:
+        pages = (len(dry_fs.files.get(path, b"")) + PAGE_BYTES - 1) // PAGE_BYTES
+        if active_mon is not None and active_mon.victim_map:
+            hit = active_mon.victim_map.get(str(path))
             if hit is not None:
                 return min(pages, hit[1])
         return pages
@@ -336,19 +341,20 @@ def read_page(
     """One 4KB pread(). Reads are recorded and fenced for scope."""
     scoped = _before(sandbox, path, "read")
     off = page_idx * PAGE_BYTES
+    dry_fs = _HOOKS.dry_run
 
-    if _DRYRUN_FS is not None:
-        buf = bytes(_DRYRUN_FS.files.get(scoped, b""))[off : off + PAGE_BYTES]
+    if dry_fs is not None:
+        buf = bytes(dry_fs.files.get(scoped, b""))[off : off + PAGE_BYTES]
     elif _posix():
-        fd = os.open(scoped, os.O_RDONLY | getattr(os, "O_DIRECT", 0))
+        dev_fd = os.open(scoped, os.O_RDONLY | getattr(os, "O_DIRECT", 0))
         try:
-            buf = os.pread(fd, PAGE_BYTES, off)
+            buf = os.pread(dev_fd, PAGE_BYTES, off)
         finally:
-            os.close(fd)
+            os.close(dev_fd)
     else:
-        with open(scoped, "rb", buffering=0) as fh:
-            fh.seek(off)
-            buf = fh.read(PAGE_BYTES)
+        with open(scoped, "rb", buffering=0) as handle:
+            handle.seek(off)
+            buf = handle.read(PAGE_BYTES)
 
     page = buf.ljust(PAGE_BYTES, b"\x00")
     event = {
@@ -375,20 +381,21 @@ def write_page(
     assert len(page) == PAGE_BYTES
     scoped = _before(sandbox, path, "write")
     off = page_idx * PAGE_BYTES
+    dry_fs = _HOOKS.dry_run
 
-    if _DRYRUN_FS is not None:
-        cur = _DRYRUN_FS.files.setdefault(scoped, bytearray())
+    if dry_fs is not None:
+        cur = dry_fs.files.setdefault(scoped, bytearray())
         if len(cur) < off + PAGE_BYTES:
             cur.extend(b"\x00" * (off + PAGE_BYTES - len(cur)))
         cur[off : off + PAGE_BYTES] = page
     elif _posix():
-        fd = os.open(scoped, os.O_RDWR | getattr(os, "O_DIRECT", 0))
+        dev_fd = os.open(scoped, os.O_RDWR | getattr(os, "O_DIRECT", 0))
         try:
-            os.pwrite(fd, page, off)
+            os.pwrite(dev_fd, page, off)
             if fdatasync:
-                os.fdatasync(fd)
+                os.fdatasync(dev_fd)
         finally:
-            os.close(fd)
+            os.close(dev_fd)
     else:
         raise SafetyFenceViolation("POSIX pwrite/fdatasync unavailable outside QEMU guest")
 
@@ -410,18 +417,19 @@ def create_file(
 ) -> None:
     """Create a fresh scratch file; never overwrites an existing path."""
     scoped = _before(sandbox, path, "create")
-    if _DRYRUN_FS is not None:
-        if scoped in _DRYRUN_FS.files:
+    dry_fs = _HOOKS.dry_run
+    if dry_fs is not None:
+        if scoped in dry_fs.files:
             raise SafetyFenceViolation(f"refusing to overwrite existing path: {scoped}")
-        _DRYRUN_FS.files[scoped] = bytearray(data)
+        dry_fs.files[scoped] = bytearray(data)
     elif _posix():
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_DIRECT", 0)
-        fd = os.open(scoped, flags, 0o644)
+        dev_fd = os.open(scoped, flags, 0o644)
         try:
-            os.write(fd, data)
-            os.fdatasync(fd)
+            os.write(dev_fd, data)
+            os.fdatasync(dev_fd)
         finally:
-            os.close(fd)
+            os.close(dev_fd)
     else:
         raise SafetyFenceViolation("POSIX create unavailable outside QEMU guest")
 
@@ -442,8 +450,9 @@ def create_file(
 def rename_file(sandbox: Sandbox, src: Path, dst: Path) -> None:
     scoped_src = _before(sandbox, src, "rename")
     scoped_dst = _before(sandbox, dst, "rename")
-    if _DRYRUN_FS is not None:
-        _DRYRUN_FS.files[scoped_dst] = _DRYRUN_FS.files.pop(scoped_src)
+    dry_fs = _HOOKS.dry_run
+    if dry_fs is not None:
+        dry_fs.files[scoped_dst] = dry_fs.files.pop(scoped_src)
     elif _posix():
         os.rename(scoped_src, scoped_dst)
         _fsync_dir(scoped_dst.parent)
@@ -460,8 +469,9 @@ def unlink_file(
     num_pages: int = 1,
 ) -> None:
     scoped = _before(sandbox, path, "unlink")
-    if _DRYRUN_FS is not None:
-        _DRYRUN_FS.files.pop(scoped, None)
+    dry_fs = _HOOKS.dry_run
+    if dry_fs is not None:
+        dry_fs.files.pop(scoped, None)
     elif _posix():
         os.unlink(scoped)
         _fsync_dir(scoped.parent)
@@ -600,9 +610,10 @@ def emit_format_sanitize(monitor: Optional[GuardMonitor] = None) -> None:
 def list_victim_files(sandbox: Sandbox, suffixes: Iterable[str]) -> List[Path]:
     """Enumerate pre-existing user files under the sandbox mount root."""
     allowed = set(suffixes)
-    if _DRYRUN_FS is not None:
+    dry_fs = _HOOKS.dry_run
+    if dry_fs is not None:
         return sorted(
-            path for path in _DRYRUN_FS.baseline_sha256 if path.suffix.lower() in allowed
+            path for path in dry_fs.baseline_sha256 if path.suffix.lower() in allowed
         )
     root = sandbox.root
     return sorted(
@@ -615,9 +626,10 @@ def list_victim_files(sandbox: Sandbox, suffixes: Iterable[str]) -> List[Path]:
 
 
 def sha256_all_preexisting() -> Tuple[int, int]:
-    if _DRYRUN_FS is None:
+    dry_fs = _HOOKS.dry_run
+    if dry_fs is None:
         return (0, 0)
-    return _DRYRUN_FS.sha256_match_all()
+    return dry_fs.sha256_match_all()
 
 
 def page_signature(page: bytes) -> str:

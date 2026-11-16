@@ -129,8 +129,9 @@ def gen_postgres_vacuum_and_oltp(
     pg_files = _files_by_categories(drive, ("postgres_db",))
     sq_files = _files_by_categories(drive, ("sqlite_db",))
 
-    pg_pages = [make_structured_page_bytes(31, rng) for _ in range(16)] + [
-        make_structured_page_bytes(32, rng) for _ in range(8)
+    pg_pages = [
+        *[make_structured_page_bytes(31, rng) for _ in range(16)],
+        *[make_structured_page_bytes(32, rng) for _ in range(8)],
     ]
     sq_hdrs = [make_structured_page_bytes(24, rng) for _ in range(4)]
     sq_leaves = [make_structured_page_bytes(25, rng) for _ in range(16)]
@@ -169,8 +170,10 @@ def gen_rocksdb_lsm_compaction(
             page = sst_hdrs[step % 8] if use_hdr else sst_blks[(win_idx + step) % 24]
             cmds.append(_write_cmd(next(free_ring), page))
 
-        for step in range(48):
-            cmds.append(_read_cmd(l0_pool[(l0_cursor + step) % len(l0_pool)]))
+        cmds.extend(
+            _read_cmd(l0_pool[(l0_cursor + step) % len(l0_pool)])
+            for step in range(48)
+        )
 
         for step in range(16):
             cmds.append(_trim_cmd(l0_pool[l0_cursor % len(l0_pool)]))
@@ -271,8 +274,10 @@ def gen_steam_pak_delta_patch(
             lba = rec.start_lba + (step % rec.num_pages)
             _append_rmw(cmds, lba, pak_pages[(win_idx + step) % 32])
 
-        for step in range(16):
-            cmds.append(_write_cmd(next(free_ring), pak_pages[step % 32]))
+        cmds.extend(
+            _write_cmd(next(free_ring), pak_pages[step % 32])
+            for step in range(16)
+        )
         yield cmds
 
 
@@ -296,8 +301,10 @@ def gen_online_luks_encryption(
             _write_cmd(free_lbas[1], luks2_pri),
             _write_cmd(free_lbas[2], luks2_sec),
         ]
-        for step in range(125):
-            cmds.append(_write_cmd(next(data_ring), cipher_blocks[(win_idx + step) % 32]))
+        cmds.extend(
+            _write_cmd(next(data_ring), cipher_blocks[(win_idx + step) % 32])
+            for step in range(125)
+        )
         yield cmds
 
 
@@ -504,11 +511,11 @@ def gen_hermetic_wiper_and_trim_nuke(
             cmds.append(_write_cmd(next(meta_ring), zero_4k))
             cmds.append(_write_cmd(next(meta_ring), cipher_pool[step % 32]))
 
-        for _ in range(32):
-            cmds.append(HostIOCommand(NVMeOpcode.WRITE_ZEROES, lba=next(meta_ring)))
-
-        for _ in range(63):
-            cmds.append(_trim_cmd(next(meta_ring)))
+        cmds.extend(
+            HostIOCommand(NVMeOpcode.WRITE_ZEROES, lba=next(meta_ring))
+            for _ in range(32)
+        )
+        cmds.extend(_trim_cmd(next(meta_ring)) for _ in range(63))
 
         cmds.append(HostIOCommand(NVMeOpcode.FORMAT_SANITIZE, lba=0))
         yield cmds

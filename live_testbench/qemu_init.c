@@ -39,8 +39,10 @@ static int run(char *const argv[]) {
 
 static void setup_guest_env(void) {
     int console_fd = open("/dev/console", O_WRONLY);
-    if (console_fd >= 0) {
-        (void)console_fd;
+    if (console_fd > 2) {
+        (void)dup2(console_fd, 1);
+        (void)dup2(console_fd, 2);
+        close(console_fd);
     }
 
     setenv("PATH", "/opt/python/bin:/bin:/sbin", 1);

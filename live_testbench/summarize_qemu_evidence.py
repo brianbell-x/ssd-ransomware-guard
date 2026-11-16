@@ -117,7 +117,7 @@ def _build_markdown_lines(
         "| --- | --- | --- | ---: | ---: | --- |",
     ]
 
-    for name, row in zip(SCENARIOS, rows):
+    for name, row in zip(SCENARIOS, rows, strict=True):
         old_row = next(item for item in old["scenarios"] if item["name"] == name)
         lines.append(_format_comparison_row(name, row, old_row))
 

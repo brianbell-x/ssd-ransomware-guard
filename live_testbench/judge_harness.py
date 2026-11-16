@@ -60,6 +60,7 @@ JSON_BUNDLE_PATH = RESULTS_DIR / "redteam_audit_bundle.json"
 MD_REPORT_PATH = RESULTS_DIR / "REDTEAM_VERIFIER_REPORT.md"
 
 POST_RUN_QUIET_SETTLE_WINDOWS = 32
+_EXT4_PAGE_TAG_SLICE = slice(4080, 4092)
 
 SUFFIX_TO_FTL_CATEGORY: Dict[str, str] = {
     ".sqlite3": "sqlite_db",
@@ -264,7 +265,7 @@ def _populate_category_matched_corpus(
     for rec in sorted(drive.files.values(), key=lambda item: item.file_id):
         by_cat.setdefault(rec.category, []).append(rec)
 
-    cat_cursors: Dict[str, int] = {cat: 0 for cat in by_cat}
+    cat_cursors: Dict[str, int] = dict.fromkeys(by_cat, 0)
     file_templates = [
         ("ledger", ".sqlite3"),
         ("report", ".pdf"),
@@ -276,7 +277,7 @@ def _populate_category_matched_corpus(
         ("cover", ".png"),
     ]
 
-    fs = None if use_real_files else io_ops.DryRunFS(root=mount_dir)
+    dry_fs = None if use_real_files else io_ops.DryRunFS(root=mount_dir)
     victim_map: Dict[str, Tuple[int, int]] = {}
 
     for idx in range(num_files):
@@ -296,13 +297,13 @@ def _populate_category_matched_corpus(
         if use_real_files:
             fpath.write_bytes(raw_bytes)
         else:
-            assert fs is not None
-            fs.add_baseline(fpath, raw_bytes)
+            assert dry_fs is not None
+            dry_fs.add_baseline(fpath, raw_bytes)
 
         victim_map[os.path.realpath(str(fpath))] = (rec.start_lba, rec.num_pages)
         victim_map[str(fpath)] = (rec.start_lba, rec.num_pages)
 
-    io_ops.install_dry_run_fs(None if use_real_files else fs)
+    io_ops.install_dry_run_fs(None if use_real_files else dry_fs)
     return victim_map
 
 
@@ -350,11 +351,11 @@ def _stage_tagged_ext4_files(
         for page_idx in range(npg):
             sig = sig0 if page_idx == 0 else sig_rest
             raw_page = make_structured_page_bytes(sig, rng, high_entropy_body=hi_ent)
-            pg = bytearray(raw_page)
+            page_buf = bytearray(raw_page)
             tag = struct.pack("<4sII", b"SG4K", idx, page_idx)
-            pg[4080:4092] = tag
+            page_buf[_EXT4_PAGE_TAG_SLICE] = tag
             page_tags[bytes(tag)] = (real_p, page_idx, cat, sig0)
-            file_buf.extend(pg)
+            file_buf.extend(page_buf)
 
         fpath.write_bytes(bytes(file_buf))
         file_page_counts[real_p] = (cat, sig0, npg)
@@ -411,7 +412,7 @@ def _preage_ext4_scratch(
 ) -> None:
     from ftl_sim.cow_ftl import make_structured_page_bytes
 
-    target_mapped = int(round(0.85 * num_lbas))
+    target_mapped = round(0.85 * num_lbas)
     currently_mapped = int(np.count_nonzero(drive.l2p >= 0))
     need_fill = max(0, min(len(free_lbas) - 4096, target_mapped - currently_mapped))
     scratch_lbas = free_lbas[:need_fill]
@@ -490,7 +491,7 @@ def _build_ext4_drive_overlay(
 
     for lba in range(num_lbas):
         row = raw_img[lba]
-        tag_candidate = row[4080:4092].tobytes()
+        tag_candidate = row[_EXT4_PAGE_TAG_SLICE].tobytes()
         if tag_candidate in page_tags:
             real_p, pg_off, _cat, _sig = page_tags[tag_candidate]
             found_file_lbas.setdefault(real_p, {})[pg_off] = lba
@@ -536,8 +537,8 @@ def _run_real_e2fsck_on_drive(
     _mkfs, fsck_bin = _find_e2fsprogs()
     assert fsck_bin is not None
 
-    with tempfile.TemporaryDirectory(prefix="ssd_guard_fsck_") as td:
-        img_path = Path(td) / "post_rollback.ext4"
+    with tempfile.TemporaryDirectory(prefix="ssd_guard_fsck_") as tmp_dir:
+        img_path = Path(tmp_dir) / "post_rollback.ext4"
         materialize_drive_image(drive, img_path, zero_unmapped)
         proc = subprocess.run(
             [fsck_bin, "-fn", str(img_path)],
@@ -775,7 +776,7 @@ def _audit_single_scenario(
     c_engine: CSsdGuardEngine,
     control_logit7: int,
 ) -> VerifiedScenarioAudit:
-    t0 = time.perf_counter()
+    start_time = time.perf_counter()
 
     with tempfile.TemporaryDirectory(prefix="rt_self_") as td_self:
         self_root = Path(td_self)
@@ -834,7 +835,7 @@ def _audit_single_scenario(
 
     min_oph = min((rec.op_headroom_pct for rec in controller.history), default=100.0)
     peak_l7 = int(controller.max_logit_seen if controller.history else 0)
-    elapsed = time.perf_counter() - t0
+    elapsed = time.perf_counter() - start_time
 
     notes = _collect_discrepancy_notes(
         scen_name,
@@ -1013,8 +1014,7 @@ def _format_forensic_section(audit: VerifiedScenarioAudit) -> List[str]:
             f"`e2fsck`: `{audit.real_e2fsck_summary}`"
         ),
     ]
-    for note in audit.discrepancy_notes:
-        out.append(f"- **JUDGE AUDIT ALERT:** {note}")
+    out.extend(f"- **JUDGE AUDIT ALERT:** {note}" for note in audit.discrepancy_notes)
     out.append("")
     return out
 
@@ -1152,11 +1152,11 @@ def _exercise_nbd_socket(sock: socket.socket, num_lbas: int) -> None:
 
     read_req = struct.pack(">IHHQQI", NBD_REQUEST_MAGIC, 0, NBD_CMD_READ, 1, 0, PAGE_BYTES)
     sock.sendall(read_req)
-    rm, re_code, rh = struct.unpack(">IIQ", sock.recv(16))
+    reply_magic, re_code, reply_handle = struct.unpack(">IIQ", sock.recv(16))
     buf = bytearray()
     while len(buf) < PAGE_BYTES:
         buf.extend(sock.recv(PAGE_BYTES - len(buf)))
-    assert rm == NBD_SIMPLE_REPLY_MAGIC and re_code == 0 and rh == 1
+    assert reply_magic == NBD_SIMPLE_REPLY_MAGIC and re_code == 0 and reply_handle == 1
 
     last_off = (num_lbas - 1) * PAGE_BYTES
     write_hdr = struct.pack(

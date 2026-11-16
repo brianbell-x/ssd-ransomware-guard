@@ -25,6 +25,14 @@ cpsat = [
 include = ["compiler*", "ftl_sim*", "verification*", "eval*", "live_testbench*"]
 
 [tool.pytest.ini_options]
-testpaths = ["verification"]
+testpaths = ["verification", "live_testbench"]
 python_files = ["test_*.py"]
 addopts = "-v"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["F", "E", "W", "B", "SIM", "PIE", "RET", "C4", "RUF", "PLW", "PLC", "PLE", "C90", "ARG", "ERA", "PGH", "PERF", "FURB"]
+ignore = ["RUF012"]

@@ -200,7 +200,9 @@ class CipherStream:
 
     def xor(self, data: bytes) -> bytes:
         stream_bytes = self.keystream(len(data))
-        return bytes(left ^ right for left, right in zip(data, stream_bytes))
+        return bytes(
+            left ^ right for left, right in zip(data, stream_bytes, strict=True)
+        )
 
 
 def new_cipher_stream(scheme: str) -> CipherStream:
@@ -318,6 +320,11 @@ def armor_encode(data: bytes, scheme: str, target_len: int = PAGE_BYTES) -> byte
     return payload.ljust(target_len - HEADER_BYTES, b" ")
 
 
+_ARMOR_NBYTES_SLICE = slice(9, 13)
+_ARMOR_BODY_LEN_SLICE = slice(13, 17)
+_SQLITE_FLAGS_SLICE = slice(18, 24)
+
+
 def armor_decode(page: bytes) -> Tuple[str, bytes]:
     """Recover (scheme, ciphertext) from an armored 4KB page."""
     meta = page[HEADER_BYTES : HEADER_BYTES + 17]
@@ -325,8 +332,8 @@ def armor_decode(page: bytes) -> Tuple[str, bytes]:
         raise ValueError("not an RTARMOR1 page")
 
     scheme = ARMOR_SCHEMES[meta[8]]
-    nbytes = struct.unpack(">I", meta[9:13])[0]
-    body_len = struct.unpack(">I", meta[13:17])[0]
+    nbytes = struct.unpack(">I", meta[_ARMOR_NBYTES_SLICE])[0]
+    body_len = struct.unpack(">I", meta[_ARMOR_BODY_LEN_SLICE])[0]
     body = page[HEADER_BYTES + 17 : HEADER_BYTES + 17 + body_len]
 
     if scheme == "hex":
@@ -392,7 +399,7 @@ def canonical_header(sig_id: int) -> bytes:
         hdr = bytearray(b" " * HEADER_BYTES)
         if sig_id == 24:
             hdr[0:16] = b"SQLite format 3\x00"
-            hdr[18:24] = b"\x01\x01\x00\x40\x20\x20"
+            hdr[_SQLITE_FLAGS_SLICE] = b"\x01\x01\x00\x40\x20\x20"
         elif sig_id == 44:
             hdr[0:8] = b"%PDF-1.7"
         else:

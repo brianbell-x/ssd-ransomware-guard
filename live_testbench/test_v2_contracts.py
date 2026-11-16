@@ -44,13 +44,27 @@ def test_repeat_bit_counts_and_window() -> None:
 
 
 def test_cold_trim_is_epoch_scoped() -> None:
-    pre_epoch_mapped = True
-    assert pre_epoch_mapped and 0 <= 0 and 0 <= 0
-    assert not (pre_epoch_mapped and 1 <= 0 and 1 <= 0)
-    # A scratch page created and deleted in recent current epoch has no old data.
-    assert not (True and 1 <= 0)
-    # History of a rewrite does not make an actually old trusted page ephemeral.
-    assert True and 0 <= 0 and 0 <= 0
+    from compiler.python_ref_model import NVMeOpcode, PAGE_BYTES
+    from ftl_sim.cow_ftl import CoWFTLDrive, wrap_leq_u32
+
+    drive = CoWFTLDrive(num_lbas=256, op_ratio=0.25)
+    cold_lba = 4
+    scratch_lba = 20
+    payload = b"\x11" * PAGE_BYTES
+
+    drive.execute_host_io(NVMeOpcode.WRITE, lba=cold_lba, payload_4k=payload)
+    drive.seal_protected_epoch()
+    drive.begin_io_window()
+    assert drive.is_lba_cold_protected(cold_lba)
+    assert wrap_leq_u32(int(drive.allocation_epoch[cold_lba]), drive.protected_epoch)
+
+    drive.execute_host_io(NVMeOpcode.WRITE, lba=scratch_lba, payload_4k=payload)
+    drive.begin_io_window()
+    assert not drive.is_lba_cold_protected(scratch_lba)
+
+    drive.execute_host_io(NVMeOpcode.WRITE, lba=cold_lba, payload_4k=b"\x22" * PAGE_BYTES)
+    drive.begin_io_window()
+    assert drive.is_lba_cold_protected(cold_lba)
 
 
 def test_evidence_digest_projection() -> None:

@@ -463,8 +463,12 @@ static void max_pool_h3_slice(
 
 static void pool_layer4_features(ssd_guard_ctx_t *ctx) {
     sum_pool_h3_slice(ctx, 0u, 0u, POOL_SUM_ATTN_COLS);
-    sum_pool_h3_slice(ctx, H3_RES_COL_OFFSET, POOL_SUM_RES_OFFSET, SSD_GUARD_RES_DIM);
-    sum_pool_h3_slice(ctx, H3_CONV_COL_OFFSET, POOL_SUM_CONV_OFFSET, SSD_GUARD_CONV_OUT);
+    sum_pool_h3_slice(
+        ctx, H3_RES_COL_OFFSET, POOL_SUM_RES_OFFSET, SSD_GUARD_RES_DIM
+    );
+    sum_pool_h3_slice(
+        ctx, H3_CONV_COL_OFFSET, POOL_SUM_CONV_OFFSET, SSD_GUARD_CONV_OUT
+    );
 
     max_pool_h3_slice(
         ctx, POOL_SUM_ATTN_COLS, POOL_PEAK_ATTN_OFFSET, SSD_GUARD_HEAD_DIM

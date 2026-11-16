@@ -5,8 +5,8 @@ from __future__ import annotations
 from .manifest import RedTeamScenario, SCENARIOS, prepare_dry_run_sandbox, run_workload
 
 __all__ = [
-    "RedTeamScenario",
     "SCENARIOS",
+    "RedTeamScenario",
     "prepare_dry_run_sandbox",
     "run_workload",
 ]

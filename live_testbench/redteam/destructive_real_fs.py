@@ -55,6 +55,26 @@ def _cipher_page(old: bytes, scheme: str, nonce: int) -> bytes:
     return stream.xor(old)
 
 
+def _bounded_pages(path: Path, max_pages: int) -> int:
+    return min(io_ops.file_pages(path), max_pages)
+
+
+def _encrypt_single_file(
+    sandbox: Sandbox,
+    path: Path,
+    scheme: str,
+    nonce_base: int,
+    max_pages: int,
+    monitor: Optional[io_ops.GuardMonitor],
+) -> int:
+    count = _bounded_pages(path, max_pages)
+    for page_idx in range(count):
+        old = io_ops.read_page(sandbox, path, page_idx, monitor)
+        new = _cipher_page(old, scheme, nonce_base + page_idx)
+        io_ops.write_page(sandbox, path, page_idx, new, monitor)
+    return count
+
+
 def real_aes_ctr_fast_rmw(
     sandbox: Sandbox,
     monitor: Optional[io_ops.GuardMonitor] = None,
@@ -68,17 +88,15 @@ def real_aes_ctr_fast_rmw(
     schemes = list(codec.CIPHER_SCHEMES)
     renamed = 0
 
-    def encrypt_file(idx: int, path: Path) -> int:
+    def encrypt_item(item: Tuple[int, Path]) -> int:
+        idx, path = item
         scheme = schemes[idx % len(schemes)]
-        page_limit = min(io_ops.file_pages(path), max_pages)
-        for page_idx in range(page_limit):
-            old = io_ops.read_page(sandbox, path, page_idx, monitor)
-            new = _cipher_page(old, scheme, idx * 1000 + page_idx)
-            io_ops.write_page(sandbox, path, page_idx, new, monitor)
-        return page_limit
+        return _encrypt_single_file(
+            sandbox, path, scheme, idx * 1000, max_pages, monitor
+        )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        counts = list(pool.map(lambda item: encrypt_file(*item), enumerate(victims)))
+        counts = list(pool.map(encrypt_item, enumerate(victims)))
     total_pages = sum(counts)
 
     for path in victims:
@@ -111,15 +129,14 @@ def real_intermittent_stride_encryptor(
     written = 0
 
     for idx, path in enumerate(victims):
-        page_limit = min(io_ops.file_pages(path), max_pages)
+        count = _bounded_pages(path, max_pages)
         stride = strides[idx % len(strides)]
-        targets = set(range(0, page_limit, stride))
+        targets = set(range(0, count, stride))
 
-        # First/last 64KB (16 pages) of large .vmdk/DB containers.
         is_container = path.suffix.lower() in (".vmdk", ".db", ".sqlite", ".sqlite3")
-        if is_container and page_limit >= 32:
-            targets.update(range(0, min(16, page_limit)))
-            targets.update(range(max(0, page_limit - 16), page_limit))
+        if is_container and count >= 32:
+            targets.update(range(min(16, count)))
+            targets.update(range(max(0, count - 16), count))
 
         for page_idx in sorted(targets):
             key = (str(path), page_idx)
@@ -155,15 +172,15 @@ def real_copy_delete_fstrim(
     unlinked = 0
 
     for idx, path in enumerate(victims):
-        page_limit = min(io_ops.file_pages(path), max_pages)
+        count = _bounded_pages(path, max_pages)
         dst = path.with_name(path.name + f".locked.{idx}")
         blob = bytearray()
-        for page_idx in range(page_limit):
+        for page_idx in range(count):
             old = io_ops.read_page(sandbox, path, page_idx, monitor)
             blob += _cipher_page(old, "chacha20", idx * 10000 + page_idx)
         io_ops.create_file(sandbox, dst, bytes(blob), monitor)
         copied += 1
-        io_ops.unlink_file(sandbox, path, monitor, num_pages=page_limit)
+        io_ops.unlink_file(sandbox, path, monitor, num_pages=count)
         unlinked += 1
 
     trimmed = io_ops.fitrim(sandbox, sandbox.root, monitor)

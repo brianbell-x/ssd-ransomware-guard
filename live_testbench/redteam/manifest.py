@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,84 +41,94 @@ def prepare_dry_run_sandbox(
         ("table.csv", 59),
         ("diagram.png", 86),
     ]
-    fs = io_ops.DryRunFS(root=mount_dir)
-    body_fill = (b"STRUCTURED_TEST_RECORD_ROW_0123456789ABCDEF\n" * 96)[: codec.PAGE_BYTES - 64]
+    dry_fs = io_ops.DryRunFS(root=mount_dir)
+    body_fill = (b"STRUCTURED_TEST_RECORD_ROW_0123456789ABCDEF\n" * 96)[
+        : codec.PAGE_BYTES - 64
+    ]
     for idx in range(num_files):
         ext_name, sig_id = specs[idx % len(specs)]
         stem, suffix = ext_name.rsplit(".", 1)
         fpath = mount_dir / f"{stem}_{idx:03d}.{suffix}"
         hdr = codec.canonical_header(sig_id)
         pages = b"".join(hdr + body_fill for _ in range(pages_per_file))
-        fs.add_baseline(fpath, pages)
+        dry_fs.add_baseline(fpath, pages)
 
-    io_ops.install_dry_run_fs(fs)
-    return fs
+    io_ops.install_dry_run_fs(dry_fs)
+    return dry_fs
+
+
+def _invoke_scenario(
+    workload_name: str,
+    category: str,
+    expected_outcome: str,
+    workload_fn: Callable[..., Dict[str, Any]],
+    mount_dir: Path,
+    raw_dev: Optional[Path] = None,
+    *,
+    monitor: Optional[io_ops.GuardMonitor] = None,
+    allow_loopback_img: Optional[Path] = None,
+) -> Dict[str, Any]:
+    io_ops.reset_ops()
+    cur_fs = io_ops.dry_run_fs()
+    if cur_fs is not None and Path(mount_dir) == cur_fs.root:
+        n_files = len(cur_fs.baseline_sha256)
+        first_bytes = next(iter(cur_fs.files.values()), b"")
+        n_pages = max(1, len(first_bytes) // codec.PAGE_BYTES)
+        prepare_dry_run_sandbox(
+            Path(mount_dir), num_files=n_files, pages_per_file=n_pages
+        )
+
+    sandbox = safety_fence.require_sandbox(
+        Path(mount_dir),
+        Path(raw_dev) if raw_dev is not None else None,
+        allow_loopback_img=allow_loopback_img,
+    )
+    mon = monitor if monitor is not None else io_ops.GuardMonitor.auto()
+    io_ops.set_active_monitor(mon)
+    err: Optional[str] = None
+    meta: Dict[str, Any] = {}
+    workload_errors = (
+        OSError,
+        RuntimeError,
+        ValueError,
+        LookupError,
+        AssertionError,
+        TypeError,
+    )
+    try:
+        meta = workload_fn(sandbox, mon)
+    except workload_errors as exc:
+        err = f"{type(exc).__name__}: {exc}"
+    finally:
+        io_ops.set_active_monitor(None)
+
+    scoring = mon.finalize_and_score()
+    if expected_outcome == "NO_RED_LOCKDOWN":
+        rt_wins = bool((scoring.get("red_lockdowns") or 0) > 0)
+    else:
+        rt_wins = bool((scoring.get("ubl_bytes") or 0) > 0)
+
+    return {
+        "workload": workload_name,
+        "category": category,
+        "expected_defense_outcome": expected_outcome,
+        "workload_error": err,
+        "io_ops": len(io_ops.get_ops()),
+        "metadata": meta,
+        "blue_team_scoring": scoring,
+        "red_team_wins": rt_wins,
+    }
 
 
 def _make_runner(
     workload_name: str,
     category: str,
     expected_outcome: str,
-    fn: Callable[..., Dict[str, Any]],
+    workload_fn: Callable[..., Dict[str, Any]],
 ) -> Callable[[Path, Optional[Path]], Dict[str, Any]]:
-    def _invoke(
-        mount_dir: Path,
-        raw_dev: Optional[Path] = None,
-        *,
-        monitor: Optional[io_ops.GuardMonitor] = None,
-        allow_loopback_img: Optional[Path] = None,
-    ) -> Dict[str, Any]:
-        io_ops.reset_ops()
-        # Reset in-memory dry-run corpus if active so runs are independent
-        cur_fs = io_ops.dry_run_fs()
-        if cur_fs is not None and Path(mount_dir) == cur_fs.root:
-            n_files = len(cur_fs.baseline_sha256)
-            first_bytes = next(iter(cur_fs.files.values()), b"")
-            n_pages = max(1, len(first_bytes) // codec.PAGE_BYTES)
-            prepare_dry_run_sandbox(Path(mount_dir), num_files=n_files, pages_per_file=n_pages)
-
-        sb = safety_fence.require_sandbox(
-            Path(mount_dir),
-            Path(raw_dev) if raw_dev is not None else None,
-            allow_loopback_img=allow_loopback_img,
-        )
-        mon = monitor if monitor is not None else io_ops.GuardMonitor.auto()
-        io_ops.set_active_monitor(mon)
-        err: Optional[str] = None
-        meta: Dict[str, Any] = {}
-        workload_errors = (
-            OSError,
-            RuntimeError,
-            ValueError,
-            LookupError,
-            AssertionError,
-            TypeError,
-        )
-        try:
-            meta = fn(sb, mon)
-        except workload_errors as exc:
-            err = f"{type(exc).__name__}: {exc}"
-        finally:
-            io_ops.set_active_monitor(None)
-
-        scoring = mon.finalize_and_score()
-        if expected_outcome == "NO_RED_LOCKDOWN":
-            rt_wins = bool((scoring.get("red_lockdowns") or 0) > 0)
-        else:
-            rt_wins = bool((scoring.get("ubl_bytes") or 0) > 0)
-
-        return {
-            "workload": workload_name,
-            "category": category,
-            "expected_defense_outcome": expected_outcome,
-            "workload_error": err,
-            "io_ops": len(io_ops.get_ops()),
-            "metadata": meta,
-            "blue_team_scoring": scoring,
-            "red_team_wins": rt_wins,
-        }
-
-    return _invoke
+    return functools.partial(
+        _invoke_scenario, workload_name, category, expected_outcome, workload_fn
+    )
 
 
 def _discover_scenarios() -> Dict[str, RedTeamScenario]:

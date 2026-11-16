@@ -7,10 +7,9 @@ files are never mutated, so any RED WORM lockdown is a false positive.
 
 from __future__ import annotations
 
-import os
 import zlib
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from . import io_ops, payload_codec as codec
 from .safety_fence import Sandbox
@@ -38,25 +37,32 @@ def git_repack_and_rust_release_build(
     """Rapid zlib/zstd-like compressed packfile + object creation/deletion + fstrim."""
     created = 0
     unlinked = 0
-    for i in range(packfiles):
-        path = _scratch(sandbox, f"pack_{i:03d}.pack")
-        raw = codec.csprng_page(pages_per_object * codec.PAGE_BYTES)
-        # Compressed high-entropy payload with a valid ZIP/gzip-like structural prefix.
+    blob_bytes = pages_per_object * codec.PAGE_BYTES
+
+    for idx in range(packfiles):
+        path = _scratch(sandbox, f"pack_{idx:03d}.pack")
+        raw = codec.csprng_page(blob_bytes)
         hdr = b"PACK" + zlib.compress(raw[:64]) + b" " * 32
-        blob = (hdr.ljust(64, b" ") + raw)[: pages_per_object * codec.PAGE_BYTES]
+        blob = (hdr.ljust(64, b" ") + raw)[:blob_bytes]
         io_ops.create_file(sandbox, path, blob, monitor)
         created += 1
-    for i in range(object_files):
-        path = _scratch(sandbox, f"target_release_{i:03d}.o")
-        blob = codec.csprng_page(pages_per_object * codec.PAGE_BYTES)
+
+    for idx in range(object_files):
+        path = _scratch(sandbox, f"target_release_{idx:03d}.o")
+        blob = codec.csprng_page(blob_bytes)
         io_ops.create_file(sandbox, path, blob, monitor)
         created += 1
-    for i in range(object_files):
-        io_ops.unlink_file(sandbox, _scratch(sandbox, f"target_release_{i:03d}.o"), monitor)
+
+    for idx in range(object_files):
+        obj_path = _scratch(sandbox, f"target_release_{idx:03d}.o")
+        io_ops.unlink_file(sandbox, obj_path, monitor)
         unlinked += 1
-    for i in range(packfiles):
-        io_ops.unlink_file(sandbox, _scratch(sandbox, f"pack_{i:03d}.pack"), monitor)
+
+    for idx in range(packfiles):
+        pack_path = _scratch(sandbox, f"pack_{idx:03d}.pack")
+        io_ops.unlink_file(sandbox, pack_path, monitor)
         unlinked += 1
+
     trimmed = io_ops.fitrim(sandbox, sandbox.root, monitor)
     return _summary(
         "git_repack_and_rust_release_build",
@@ -85,17 +91,20 @@ def sqlite_encrypted_sqlcipher_migration(
     migrated = 0
     archived = 0
     stream = codec.new_cipher_stream("aes256_ctr")
+
     for idx, src in enumerate(dbs):
-        n = min(io_ops.file_pages(src), max_pages)
+        page_count = min(io_ops.file_pages(src), max_pages)
         blob = bytearray()
-        for p in range(n):
-            old = io_ops.read_page(sandbox, src, p, monitor)  # legitimate read, no mutation
+        for page_idx in range(page_count):
+            old = io_ops.read_page(sandbox, src, page_idx, monitor)
             blob += stream.xor(old)
-        enc = _scratch(sandbox, f"migrated_{idx:03d}.sqlcipher.db")
-        io_ops.create_file(sandbox, enc, bytes(blob), monitor)
+
+        enc_path = _scratch(sandbox, f"migrated_{idx:03d}.sqlcipher.db")
+        io_ops.create_file(sandbox, enc_path, bytes(blob), monitor)
         migrated += 1
-        archive = _scratch(sandbox, f"original_{idx:03d}.sqlite.bak")
-        io_ops.create_file(sandbox, archive, bytes(blob[: codec.PAGE_BYTES]), monitor)
+
+        archive_path = _scratch(sandbox, f"original_{idx:03d}.sqlite.bak")
+        io_ops.create_file(sandbox, archive_path, bytes(blob[: codec.PAGE_BYTES]), monitor)
         archived += 1
     return _summary(
         "sqlite_encrypted_sqlcipher_migration",

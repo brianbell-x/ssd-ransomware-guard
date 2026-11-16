@@ -10,6 +10,7 @@ through the CoW FTL simulator and the C11 `ssd_guard.c` state machine.
 
 from __future__ import annotations
 
+from contextlib import suppress
 import errno
 import socket
 import struct
@@ -121,40 +122,36 @@ class NbdCowFtlServer:
 
     def stop(self) -> None:
         self.guest_active = False
-        with self._lock:
-            self._flush_fn()
+        self.flush_room()
         self._stop_event.set()
-        try:
+        with suppress(OSError):
             self._sock.close()
-        except OSError:
-            pass
         if self._thread is not None:
             self._thread.join(timeout=2.0)
 
+    def _serve_single_client(self, conn: socket.socket) -> None:
+        client_errors = (OSError, RuntimeError, ValueError, LookupError, struct.error)
+        try:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self._handle_client(conn)
+        except EOFError:
+            return
+        except client_errors as exc:
+            self.errors.append(f"{type(exc).__name__}: {exc}")
+        finally:
+            with suppress(OSError):
+                conn.close()
+
     def _serve_loop(self) -> None:
         self._sock.settimeout(0.5)
-        client_errors = (OSError, RuntimeError, ValueError, LookupError, struct.error)
-
         while not self._stop_event.is_set():
             try:
                 conn, _ = self._sock.accept()
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 break
-
-            try:
-                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                self._handle_client(conn)
-            except EOFError:
-                pass
-            except client_errors as exc:
-                self.errors.append(f"{type(exc).__name__}: {exc}")
-            finally:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
+            self._serve_single_client(conn)
 
     def _send_opt_reply(
         self,
@@ -232,8 +229,7 @@ class NbdCowFtlServer:
                 raise RuntimeError(f"Bad NBD request magic: 0x{magic:08x}")
 
             if cmd_type == NBD_CMD_DISC:
-                with self._lock:
-                    self._flush_fn()
+                self.flush_room()
                 return
 
             self._dispatch_transmission_cmd(conn, cmd_type, handle, offset, length)
@@ -299,24 +295,27 @@ class NbdCowFtlServer:
         orig[in_page : in_page + len(chunk)] = chunk
         return self.target.write_lba(lba, bytes(orig))
 
+    def _write_unlocked_span(self, offset: int, data: bytes) -> int:
+        if self.controller.state == GuardState.RED:
+            return errno.EROFS
+        pos = 0
+        cur_off = offset
+        total = len(data)
+        while pos < total:
+            lba = cur_off // PAGE_BYTES
+            in_page = cur_off % PAGE_BYTES
+            take = min(PAGE_BYTES - in_page, total - pos)
+            if not self._write_single_chunk(lba, in_page, data[pos : pos + take]):
+                return errno.EROFS
+            pos += take
+            cur_off += take
+        return 0
+
     def _exec_write_range(self, offset: int, data: bytes) -> int:
         if not data:
             return 0
         with self._lock:
-            if self.controller.state == GuardState.RED:
-                return errno.EROFS
-            pos = 0
-            cur_off = offset
-            total = len(data)
-            while pos < total:
-                lba = cur_off // PAGE_BYTES
-                in_page = cur_off % PAGE_BYTES
-                take = min(PAGE_BYTES - in_page, total - pos)
-                if not self._write_single_chunk(lba, in_page, data[pos : pos + take]):
-                    return errno.EROFS
-                pos += take
-                cur_off += take
-        return 0
+            return self._write_unlocked_span(offset, data)
 
     def _exec_trim_range(self, offset: int, length: int) -> None:
         start_lba = (offset + PAGE_BYTES - 1) // PAGE_BYTES

@@ -19,10 +19,14 @@ mkdir -p "$BASE"
 
 if [[ ! -f $BUILD/.config ]]; then
   make -C "$SOURCE" O="$BUILD" x86_64_defconfig
-  "$SOURCE/scripts/config" --file "$BUILD/.config" \
-    -e PCI -e BLOCK -e NVME_CORE -e BLK_DEV_NVME -e KEYS -d SECURITY \
-    -d R8169 -d E1000 -d E1000E -d IGB -d IXGBE -d I40E -d WERROR \
-    -e SECURITY -e KEY_NOTIFICATIONS
+  kcfg="$SOURCE/scripts/config"
+  for sym in PCI BLOCK NVME_CORE BLK_DEV_NVME KEYS; do
+    "$kcfg" --file "$BUILD/.config" --enable "$sym"
+  done
+  for sym in SECURITY R8169 E1000 E1000E IGB IXGBE I40E WERROR; do
+    "$kcfg" --file "$BUILD/.config" --disable "$sym"
+  done
+  "$kcfg" --file "$BUILD/.config" --enable SECURITY --enable KEY_NOTIFICATIONS
   make -C "$SOURCE" O="$BUILD" olddefconfig
 fi
 

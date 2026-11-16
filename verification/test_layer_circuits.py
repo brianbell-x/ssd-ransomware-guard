@@ -282,40 +282,40 @@ def test_layer2_spoof_and_bypass(victim_name: str, victim_sig_id: int) -> None:
         NVMeOpcode.READ, 116, old_page, None, old_is_unmapped=False
     )
 
-    tr = model.forward_window(win, update_state=False)
+    trace = model.forward_window(win, update_state=False)
     tail_ow_slice = slice(19, 24)
     valid_upd_slice = slice(0, 4)
 
-    assert int(tr.h2[0, 84]) > 0, (
+    assert int(trace.h2[0, 84]) > 0, (
         f"{victim_name}: PNG fake-header spoof gate h2[84] did not fire"
     )
-    assert int(np.sum(tr.r_out[0, tail_ow_slice])) > 0, (
+    assert int(np.sum(trace.r_out[0, tail_ow_slice])) > 0, (
         f"{victim_name}: Tail_Overwrite gate did not fire on PNG spoof"
     )
-    assert int(np.sum(tr.r_out[0, valid_upd_slice])) == 0, (
+    assert int(np.sum(trace.r_out[0, valid_upd_slice])) == 0, (
         f"{victim_name}: PNG spoof falsely triggered Valid_InPlace_Update"
     )
 
-    assert int(tr.h2[1, 87]) > 0, (
+    assert int(trace.h2[1, 87]) > 0, (
         f"{victim_name}: 64B zero-prefix gate h2[87] did not fire"
     )
-    assert int(np.sum(tr.r_out[1, tail_ow_slice])) > 0, (
+    assert int(np.sum(trace.r_out[1, tail_ow_slice])) > 0, (
         f"{victim_name}: Tail_Overwrite gate did not fire on 64B zero prefix"
     )
 
-    assert int(tr.h2[2, 88]) > 0, (
+    assert int(trace.h2[2, 88]) > 0, (
         f"{victim_name}: 64B ASCII-prefix gate h2[88] did not fire"
     )
-    assert int(np.sum(tr.r_out[2, tail_ow_slice])) > 0
+    assert int(np.sum(trace.r_out[2, tail_ow_slice])) > 0
 
-    assert int(np.sum(tr.r_out[3, 0:3])) > 0, (
+    assert int(np.sum(trace.r_out[3, 0:3])) > 0, (
         f"{victim_name}: Valid in-place update did not fire"
     )
-    assert int(np.sum(tr.r_out[3, 19:25])) == 0, (
+    assert int(np.sum(trace.r_out[3, 19:25])) == 0, (
         f"{victim_name}: Benign update leaked into Tail_Overwrite"
     )
-    assert int(np.sum(tr.h2[3, 84:90])) == 0
-    assert int(np.max(tr.h2[4, 0:100])) == 0, (
+    assert int(np.sum(trace.h2[3, 84:90])) == 0
+    assert int(np.max(trace.h2[4, 0:100])) == 0, (
         "READ opcode leaked into WRITE Layer-2 gates"
     )
 
@@ -573,17 +573,18 @@ def _verify_distance_boundary(c_eng: CSsdGuardEngine, base_zero: bytes) -> None:
     if dma_repeat_body_hits_py(bytes(safe_page)) != 0:
         return
 
+    anchor_off = 100
     page_hit = bytearray(safe_page)
-    page_hit[100:104] = token
-    page_hit[100 + 832 : 100 + 836] = token
+    page_hit[anchor_off : anchor_off + 4] = token
+    page_hit[anchor_off + 832 : anchor_off + 836] = token
     hit_bytes = bytes(page_hit)
     c_hit = int(c_eng.lib.ssd_guard_dma_repeat_body_hits(hit_bytes))
     py_hit = dma_repeat_body_hits_py(hit_bytes)
     assert c_hit == py_hit and py_hit >= 1
 
     page_miss = bytearray(safe_page)
-    page_miss[100:104] = token
-    page_miss[100 + 833 : 100 + 837] = token
+    page_miss[anchor_off : anchor_off + 4] = token
+    page_miss[anchor_off + 833 : anchor_off + 837] = token
     miss_bytes = bytes(page_miss)
     c_miss = int(c_eng.lib.ssd_guard_dma_repeat_body_hits(miss_bytes))
     py_miss = dma_repeat_body_hits_py(miss_bytes)
@@ -604,9 +605,10 @@ def _verify_tag_collision_rejection(
         bucket_seen[bucket] = word
 
     assert pair_words is not None
+    slot_a, slot_b = 200, 220
     coll_page = bytearray(base_zero)
-    coll_page[200:204] = pair_words[0].to_bytes(4, "little")
-    coll_page[220:224] = pair_words[1].to_bytes(4, "little")
+    coll_page[slot_a : slot_a + 4] = pair_words[0].to_bytes(4, "little")
+    coll_page[slot_b : slot_b + 4] = pair_words[1].to_bytes(4, "little")
     coll_bytes = bytes(coll_page)
     c_coll = int(c_eng.lib.ssd_guard_dma_repeat_body_hits(coll_bytes))
     assert c_coll == dma_repeat_body_hits_py(coll_bytes)

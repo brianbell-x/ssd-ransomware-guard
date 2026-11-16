@@ -39,7 +39,6 @@ from compiler.compile_weights import (
     CONV_OUT_CHANNELS,
     D_IN,
     HEAD_DIM,
-    L2_OUT,
     L4_HID,
     L4_OUT,
     POOL_DIM,
@@ -146,9 +145,9 @@ def _const(val: int) -> SymLinExpr:
     ival = int(val)
     return SymLinExpr(
         const_bias=ival,
-        coeffs=dict(),
-        var_refs=dict(),
-        var_bounds=dict(),
+        coeffs={},
+        var_refs={},
+        var_bounds={},
         lo=ival,
         hi=ival,
     )
@@ -362,7 +361,7 @@ class Z3NetworkCompiler:
         if not dedup:
             return _const(const_max)
 
-        mkey = tuple(sorted(dedup.keys())) + (("C", const_max),)
+        mkey = (*sorted(dedup.keys()), ("C", const_max))
         if mkey in self._max_memo:
             return self._max_memo[mkey]
 
@@ -675,6 +674,26 @@ class Z3NetworkCompiler:
             f"co_c{out_c}",
         )
 
+    def _project_step_channels(
+        self,
+        weights: np.ndarray,
+        biases: np.ndarray,
+        shifts: np.ndarray,
+        in_vec: Sequence[SymLinExpr],
+        out_dim: int,
+        tag_prefix: str,
+    ) -> List[SymLinExpr]:
+        return [
+            self._sparse_relu_channel(
+                weights[:, chan],
+                in_vec,
+                int(biases[chan]),
+                int(shifts[chan]),
+                f"{tag_prefix}{chan}",
+            )
+            for chan in range(out_dim)
+        ]
+
     def _encode_layer3(
         self,
         h2_seq: List[List[SymLinExpr]],
@@ -692,24 +711,18 @@ class Z3NetworkCompiler:
                 head_idx, q_seq, k_seq, v_seq, ctx_seq, relax_head
             )
 
-        a_out: List[List[SymLinExpr]] = []
-        r_out: List[List[SymLinExpr]] = []
-        for step in range(SEQ_LEN):
-            ao_step = [
-                self._sparse_relu_channel(
-                    net.WO[:, ch], ctx_seq[step], int(net.bO[ch]), int(net.sO[ch]), f"ao_c{ch}"
-                )
-                for ch in range(ATTN_DIM)
-            ]
-            a_out.append(ao_step)
-
-            ro_step = [
-                self._sparse_relu_channel(
-                    net.WR[:, ch], h2_seq[step], int(net.bR[ch]), int(net.sR[ch]), f"ro_c{ch}"
-                )
-                for ch in range(RES_DIM)
-            ]
-            r_out.append(ro_step)
+        a_out = [
+            self._project_step_channels(
+                net.WO, net.bO, net.sO, ctx_seq[step], ATTN_DIM, "ao_c"
+            )
+            for step in range(SEQ_LEN)
+        ]
+        r_out = [
+            self._project_step_channels(
+                net.WR, net.bR, net.sR, h2_seq[step], RES_DIM, "ro_c"
+            )
+            for step in range(SEQ_LEN)
+        ]
 
         c_out: List[List[SymLinExpr]] = [
             [_const(0)] * CONV_OUT_CHANNELS for _ in range(SEQ_LEN)
@@ -727,7 +740,7 @@ class Z3NetworkCompiler:
     ]:
         net = self.net
         u_pool: List[SymLinExpr] = [_const(0)] * POOL_DIM
-        sum_map = list(range(0, 48)) + list(range(64, 96)) + list(range(96, 112))
+        sum_map = [*range(48), *range(64, 96), *range(96, 112)]
         for idx_u, ch_h3 in enumerate(sum_map):
             u_pool[idx_u] = self.clipped_relu(
                 _linear_comb([(1, h3_seq[step][ch_h3]) for step in range(SEQ_LEN)], 0),
@@ -975,11 +988,12 @@ def _prove_theorem_1_variant(
             )
         )
 
-    for _ in range(len(x_win), SEQ_LEN):
-        x_win.append(idle_sym)
+    x_win.extend([idle_sym] * (SEQ_LEN - len(x_win)))
 
-    out = compiler.encode_forward_window(x_win, monotone_head34_lower_bound=True)
-    logit7: SymLinExpr = out["logits"][ATK_LOGIT_IDX]
+    forward_out = compiler.encode_forward_window(
+        x_win, monotone_head34_lower_bound=True
+    )
+    logit7: SymLinExpr = forward_out["logits"][ATK_LOGIT_IDX]
     solver.add(logit7.to_z3(solver.ctx) < yellow_logit)
     chk = solver.check()
     elapsed_ms = (time.perf_counter() - start_t) * 1000.0
@@ -989,7 +1003,7 @@ def _prove_theorem_1_variant(
         cex_msg = _format_sat_counterexample(
             solver,
             logit7,
-            out["h4"],
+            forward_out["h4"],
             "Evasion counterexample",
             f"< {yellow_logit}",
         )
@@ -1280,11 +1294,12 @@ def _prove_3b_armor_non_evasion(
             )
         )
 
-    for _ in range(len(x_win), SEQ_LEN):
-        x_win.append(idle_sym)
+    x_win.extend([idle_sym] * (SEQ_LEN - len(x_win)))
 
-    out = compiler.encode_forward_window(x_win, monotone_head34_lower_bound=True)
-    logit7: SymLinExpr = out["logits"][ATK_LOGIT_IDX]
+    forward_out = compiler.encode_forward_window(
+        x_win, monotone_head34_lower_bound=True
+    )
+    logit7: SymLinExpr = forward_out["logits"][ATK_LOGIT_IDX]
     solver.add(logit7.to_z3(solver.ctx) < red_logit)
     chk = solver.check()
 
@@ -1345,11 +1360,10 @@ def _prove_3c_grammar_drop_non_evasion(
             )
         )
 
-    for _ in range(len(x_win), SEQ_LEN):
-        x_win.append(idle_sym)
+    x_win.extend([idle_sym] * (SEQ_LEN - len(x_win)))
 
-    destroyed_sigs = list(range(0, RECOGNIZED_STRUCT_SIGS))
-    out = compiler.encode_forward_window(
+    destroyed_sigs = list(range(RECOGNIZED_STRUCT_SIGS))
+    forward_out = compiler.encode_forward_window(
         x_win,
         monotone_head34_lower_bound=True,
         known_zero_new_sigs=destroyed_sigs,
@@ -1358,7 +1372,7 @@ def _prove_3c_grammar_drop_non_evasion(
         "Destroyed-header constraint domain must be non-empty!"
     )
 
-    logit7: SymLinExpr = out["logits"][ATK_LOGIT_IDX]
+    logit7: SymLinExpr = forward_out["logits"][ATK_LOGIT_IDX]
     solver.add(logit7.to_z3(solver.ctx) < red_logit)
     chk = solver.check()
 

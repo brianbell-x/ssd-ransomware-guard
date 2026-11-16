@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Optional
+from typing import Optional, Protocol
 
 import numpy as np
 
@@ -20,10 +20,7 @@ from compiler.compile_weights import (
     CONV_OUT_CHANNELS,
     D_IN,
     HEAD_DIM,
-    L1_OUT,
-    L2_OUT,
     L3_OUT,
-    L4_HID,
     L4_OUT,
     LUT_MIN_LOGIT,
     LUT_STEP_SHIFT,
@@ -85,20 +82,24 @@ _ENTROPY_THRESHOLDS = (3.0, 5.5, 7.2, 7.85)
 _DELTA_ENT_THRESHOLDS = (0.5, 1.5, 3.0, 5.0)
 _CLASS_COUNT = 7
 
-_ACTIVE_C_LIB = None
+class _NativeDmaLib(Protocol):
+    def ssd_guard_dma_repeat_body_hits(self, page_4k: bytes) -> int: ...
+
+    def ssd_guard_dma_repeat_prefix2k_hits(self, page_4k: bytes) -> int: ...
 
 
-def register_active_c_lib(lib: object) -> None:
+_C_LIB_HOLDER: list[Optional[_NativeDmaLib]] = [None]
+
+
+def register_active_c_lib(lib: _NativeDmaLib) -> None:
     """Register loaded C11 library so `dma_repeat_body_hits` uses native C speed."""
-    global _ACTIVE_C_LIB
-    _ACTIVE_C_LIB = lib
+    _C_LIB_HOLDER[0] = lib
 
 
 def unregister_active_c_lib(lib: object) -> None:
     """Unregister native C11 library handle before `FreeLibrary` on Windows."""
-    global _ACTIVE_C_LIB
-    if _ACTIVE_C_LIB is lib:
-        _ACTIVE_C_LIB = None
+    if _C_LIB_HOLDER[0] is lib:
+        _C_LIB_HOLDER[0] = None
 
 
 def _dma_repeat_scan_limit_py(page_4k: bytes, limit_excl: int) -> int:
@@ -122,7 +123,8 @@ def _dma_repeat_scan_limit_py(page_4k: bytes, limit_excl: int) -> int:
         cur_tag = word & 0xFFFF
 
         in_bounds = cand >= HEADER_BYTES and 1 <= (offset - cand) <= DMA_REPEAT_WINDOW
-        if in_bounds and prev_tag == cur_tag and view[cand : cand + 4] == view[offset : offset + 4]:
+        token_eq = prev_tag == cur_tag and view[cand : cand + 4] == view[offset : offset + 4]
+        if in_bounds and token_eq:
             hits += 1
 
         pos_tbl[slot] = offset
@@ -143,16 +145,18 @@ def dma_repeat_prefix2k_hits_py(page_4k: bytes) -> int:
 def dma_repeat_body_hits(page_4k: bytes) -> int:
     """Compute bounded 256-entry 4-byte repeat hits over body offsets."""
     assert len(page_4k) == PAGE_BYTES
-    if _ACTIVE_C_LIB is not None:
-        return int(_ACTIVE_C_LIB.ssd_guard_dma_repeat_body_hits(page_4k))
+    active_lib = _C_LIB_HOLDER[0]
+    if active_lib is not None:
+        return int(active_lib.ssd_guard_dma_repeat_body_hits(page_4k))
     return dma_repeat_body_hits_py(page_4k)
 
 
 def dma_repeat_prefix2k_hits(page_4k: bytes) -> int:
     """Compute bounded 256-entry 4-byte repeat hits over prefix body offsets."""
     assert len(page_4k) == PAGE_BYTES
-    if _ACTIVE_C_LIB is not None:
-        return int(_ACTIVE_C_LIB.ssd_guard_dma_repeat_prefix2k_hits(page_4k))
+    active_lib = _C_LIB_HOLDER[0]
+    if active_lib is not None:
+        return int(active_lib.ssd_guard_dma_repeat_prefix2k_hits(page_4k))
     return dma_repeat_prefix2k_hits_py(page_4k)
 
 

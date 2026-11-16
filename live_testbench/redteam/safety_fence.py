@@ -22,6 +22,7 @@ from __future__ import annotations
 import os
 import stat
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -72,10 +73,10 @@ def _verify_canary(mount_root: Path) -> None:
     root = _real(mount_root)
     canary = root / CANARY_FILENAME
     try:
-        st = canary.lstat()
+        stat_res = canary.lstat()
     except OSError as exc:
         raise SafetyFenceViolation(f"filesystem canary missing at {canary}: {exc}") from exc
-    if not stat.S_ISREG(st.st_mode):
+    if not stat.S_ISREG(stat_res.st_mode):
         raise SafetyFenceViolation(f"filesystem canary is not a regular file: {canary}")
     try:
         token = canary.read_bytes()
@@ -92,10 +93,10 @@ def _verify_raw_dev(raw_dev: Optional[Path], allow_loopback_img: Optional[Path])
         return None
     dev = Path(raw_dev)
     try:
-        st = dev.stat()
+        stat_res = dev.stat()
     except OSError as exc:
         raise SafetyFenceViolation(f"raw block device not found: {dev}: {exc}") from exc
-    if not stat.S_ISBLK(st.st_mode):
+    if not stat.S_ISBLK(stat_res.st_mode):
         raise SafetyFenceViolation(f"raw target is not a block device: {dev}")
     if allow_loopback_img is not None:
         if not _verify_loopback_image(allow_loopback_img):
@@ -169,19 +170,17 @@ def require_sandbox(
 
 def self_test() -> dict:
     """Exercise the fence in a temporary simulated loopback sandbox (no raw I/O)."""
-    import tempfile
-
-    with tempfile.TemporaryDirectory(prefix="ssd_guard_fence_") as td:
-        root = Path(td)
+    with tempfile.TemporaryDirectory(prefix="ssd_guard_fence_") as tmp_dir:
+        root = Path(tmp_dir)
         (root / CANARY_FILENAME).write_bytes(CANARY_TOKEN)
-        sb = require_sandbox(root)
-        sb.before_mutation()
-        scoped = sb.assert_scoped(root / "nested" / "file.bin")
+        sandbox = require_sandbox(root)
+        sandbox.before_mutation()
+        scoped = sandbox.assert_scoped(root / "nested" / "file.bin")
         assert scoped == root / "nested" / "file.bin"
 
         (root / CANARY_FILENAME).write_bytes(b"WRONG\n")
         try:
-            sb.before_mutation()
+            sandbox.before_mutation()
         except SafetyFenceViolation:
             token_check = True
         else:
@@ -193,12 +192,12 @@ def self_test() -> dict:
         except SystemExit as exc:
             missing_check = exc.code == EXIT_CODE_SAFETY_FENCE
         else:
-            missing_check = True
+            missing_check = False
 
-    outside = Path(td + "_outside")
+    outside = Path(tmp_dir + "_outside")
     escape_check = False
     try:
-        sb.assert_scoped(outside)
+        sandbox.assert_scoped(outside)
     except SafetyFenceViolation:
         escape_check = True
 

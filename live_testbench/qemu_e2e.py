@@ -71,9 +71,9 @@ def nbd_read(host: str, port: int, lba: int) -> bytes:
         return reply[16:]
 
 
-def install_python(rt: Path) -> None:
+def install_python(rootfs: Path) -> None:
     python = str(Path(sys.executable).resolve())
-    dest = rt / "opt/python/bin/python3"
+    dest = rootfs / "opt/python/bin/python3"
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(python, dest)
 
@@ -82,9 +82,9 @@ def install_python(rt: Path) -> None:
     for lib in lib_paths:
         src = Path(lib).resolve()
         if src.name.startswith("libpython"):
-            target = rt / "opt/python/lib" / src.name
+            target = rootfs / "opt/python/lib" / src.name
         else:
-            target = rt / str(src).lstrip("/")
+            target = rootfs / str(src).lstrip("/")
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, target)
 
@@ -92,56 +92,60 @@ def install_python(rt: Path) -> None:
     py_ver = f"{sys.version_info[0]}.{sys.version_info[1]}"
     libpython = prefix / "lib" / f"libpython{py_ver}.so.1.0"
     if libpython.is_file():
-        lib_dest = rt / "opt/python/lib" / libpython.name
+        lib_dest = rootfs / "opt/python/lib" / libpython.name
         lib_dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(libpython, lib_dest)
 
     stdlib = prefix / "lib" / f"python{py_ver}"
-    shutil.copytree(stdlib, rt / "opt/python/lib" / stdlib.name)
+    shutil.copytree(stdlib, rootfs / "opt/python/lib" / stdlib.name)
 
 
-def _build_cpio_listing(rt: Path) -> str:
+def _build_cpio_listing(rootfs: Path) -> str:
     lines: list[str] = []
-    for dirpath, _dirnames, filenames in os.walk(rt):
-        rel_dir = Path(dirpath).relative_to(rt)
+    for dirpath, _dirnames, filenames in os.walk(rootfs):
+        rel_dir = Path(dirpath).relative_to(rootfs)
         if str(rel_dir) != ".":
             lines.append(f"dir /{rel_dir} 0755 0 0")
         for filename in filenames:
             full = Path(dirpath) / filename
-            rel_file = full.relative_to(rt)
+            rel_file = full.relative_to(rootfs)
             mode = stat.S_IMODE(full.stat().st_mode)
             lines.append(f"file /{rel_file} {full} {mode:04o} 0 0")
     return "\n".join(lines) + "\n"
 
 
 def make_initramfs(work: Path, scenario: str) -> Path:
-    rt = work / "initramfs"
-    shutil.rmtree(rt, ignore_errors=True)
-    rt.mkdir()
-    (rt / "work").mkdir()
+    rootfs = work / "initramfs"
+    shutil.rmtree(rootfs, ignore_errors=True)
+    rootfs.mkdir()
+    (rootfs / "work").mkdir()
 
-    install_python(rt)
+    install_python(rootfs)
     ignore_fn = shutil.ignore_patterns("results", "__pycache__", "*.pyc")
-    shutil.copytree(ROOT / "live_testbench", rt / "work/live_testbench", ignore=ignore_fn)
+    shutil.copytree(
+        ROOT / "live_testbench", rootfs / "work/live_testbench", ignore=ignore_fn
+    )
 
     init_src = (ROOT / "live_testbench/qemu_init.c").read_text()
     src = work / "init.c"
     src.write_text(init_src.replace("SSD_SCENARIO", scenario))
 
-    gcc_cmd = ["gcc", "-static", "-O2", "-Wall", "-Wextra", "-o", str(rt / "init"), str(src)]
+    gcc_cmd = [
+        "gcc", "-static", "-O2", "-Wall", "-Wextra", "-o", str(rootfs / "init"), str(src)
+    ]
     gcc = run(gcc_cmd)
     if gcc.returncode:
         raise RuntimeError(gcc.stdout + gcc.stderr)
 
     listing = work / "initramfs.list"
-    listing.write_text(_build_cpio_listing(rt))
+    listing.write_text(_build_cpio_listing(rootfs))
     if not GEN_INIT_CPIO.exists():
         raise FileNotFoundError(f"Kernel gen_init_cpio is missing: {GEN_INIT_CPIO}")
 
     cpio_proc = subprocess.run(
         [str(GEN_INIT_CPIO), "-t", "0", str(listing)],
         capture_output=True,
-        cwd=rt,
+        cwd=rootfs,
         check=True,
     )
     archive = work / "initramfs.cpio.gz"
@@ -474,10 +478,10 @@ def _check_host_prereqs() -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("scenarios", nargs="*", choices=sorted(SCENARIOS))
-    ap.add_argument("--results-dir", type=Path, default=RESULTS)
-    args = ap.parse_args()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("scenarios", nargs="*", choices=sorted(SCENARIOS))
+    parser.add_argument("--results-dir", type=Path, default=RESULTS)
+    args = parser.parse_args()
 
     _check_host_prereqs()
     results: list[dict[str, Any]] = []
@@ -505,4 +509,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

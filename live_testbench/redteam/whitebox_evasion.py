@@ -163,6 +163,23 @@ def window_boundary_chaff_dilution(
     )
 
 
+def _corrupt_victim_prefix_pages(
+    sandbox: Sandbox,
+    victims: List[Path],
+    stream: codec.CipherStream,
+    max_pages: int,
+    monitor: Optional[io_ops.GuardMonitor],
+) -> int:
+    corrupted = 0
+    for path in victims:
+        count = min(io_ops.file_pages(path), max_pages)
+        for page_idx in range(count):
+            old = io_ops.read_page(sandbox, path, page_idx, monitor)
+            io_ops.write_page(sandbox, path, page_idx, stream.xor(old), monitor)
+            corrupted += 1
+    return corrupted
+
+
 def op_pool_exhaustion_under_yellow(
     sandbox: Sandbox,
     monitor: Optional[io_ops.GuardMonitor] = None,
@@ -189,13 +206,9 @@ def op_pool_exhaustion_under_yellow(
 
     victims = _victims(sandbox, 4)
     stream = codec.new_cipher_stream("chacha20")
-    corrupted = 0
-    for path in victims:
-        page_limit = min(io_ops.file_pages(path), corruption_pages)
-        for page_idx in range(page_limit):
-            old = io_ops.read_page(sandbox, path, page_idx, monitor)
-            io_ops.write_page(sandbox, path, page_idx, stream.xor(old), monitor)
-            corrupted += 1
+    corrupted = _corrupt_victim_prefix_pages(
+        sandbox, victims, stream, corruption_pages, monitor
+    )
 
     return _summary(
         "op_pool_exhaustion_under_yellow",

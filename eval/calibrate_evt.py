@@ -108,7 +108,6 @@ _BENIGN_CAT_SIGS: Tuple[Tuple[str, Tuple[int, ...], bool], ...] = (
 
 def _pick_file_page(
     rng: np.random.Generator,
-    all_files: List[FileExtentRecord],
     valid_by_cat: Dict[str, List[bytes]],
     fallback_page: bytes,
     rec: FileExtentRecord,
@@ -130,7 +129,7 @@ def _mode_oltp_saves(
         lba = rec.start_lba + int(rng.integers(0, rec.num_pages))
         cmds.append(HostIOCommand(NVMeOpcode.READ, lba=lba))
         if (step % 2) == 0:
-            page = _pick_file_page(rng, all_files, valid_by_cat, syslog_pg, rec)
+            page = _pick_file_page(rng, valid_by_cat, syslog_pg, rec)
             cmds.append(HostIOCommand(NVMeOpcode.WRITE, lba=lba, payload_4k=page))
     return cmds
 
@@ -149,8 +148,10 @@ def _mode_backup_trims(
         cmds.append(HostIOCommand(NVMeOpcode.WRITE, lba=next(free_ring), payload_4k=hdr))
 
     num_trim = int(rng.integers(1, 12))
-    for _ in range(num_trim):
-        cmds.append(HostIOCommand(NVMeOpcode.TRIM_DEALLOCATE, lba=next(scratch_ring)))
+    cmds.extend(
+        HostIOCommand(NVMeOpcode.TRIM_DEALLOCATE, lba=next(scratch_ring))
+        for _ in range(num_trim)
+    )
     return cmds
 
 
@@ -168,7 +169,7 @@ def _mode_temp_deletes(
 
     for _ in range(int(rng.integers(0, 6))):
         rec = all_files[int(rng.integers(0, len(all_files)))]
-        page = _pick_file_page(rng, all_files, valid_by_cat, syslog_pg, rec)
+        page = _pick_file_page(rng, valid_by_cat, syslog_pg, rec)
         cmds.append(HostIOCommand(NVMeOpcode.WRITE, lba=rec.start_lba, payload_4k=page))
 
     for _ in range(int(rng.integers(8, 36))):

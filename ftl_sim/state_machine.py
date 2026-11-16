@@ -120,7 +120,7 @@ class TimeMachineController:
         self.below_yellow_streak: int = 0
         self.red_prob_streak: int = 0
         self.yellow_cold_tainted: bool = False
-        self.yellow_destructive_strike_windows: int = 0
+        self.yellow_strike_windows: int = 0
 
     def reset_controller_only(self) -> None:
         self.engine.reset_state()
@@ -132,7 +132,7 @@ class TimeMachineController:
         """Advance authenticated Cold-Epoch checkpoint on quiescent GREEN drive."""
         self.drive.advance_authenticated_checkpoint()
         self.yellow_cold_tainted = False
-        self.yellow_destructive_strike_windows = 0
+        self.yellow_strike_windows = 0
 
     def _record_cmd_cold_impact(
         self,
@@ -160,9 +160,13 @@ class TimeMachineController:
             cold_mutated.add(cmd.lba)
             return False
 
-        if cmd.opcode == NVMeOpcode.WRITE and cmd.payload_4k is not None:
-            if cmd.payload_4k != self.drive.read_lba_bytes(cmd.lba):
-                cold_mutated.add(cmd.lba)
+        is_changed_write = (
+            cmd.opcode == NVMeOpcode.WRITE
+            and cmd.payload_4k is not None
+            and cmd.payload_4k != self.drive.read_lba_bytes(cmd.lba)
+        )
+        if is_changed_write:
+            cold_mutated.add(cmd.lba)
         return False
 
     def _charge_worm_bucket(self, cmd: HostIOCommand, is_worm: bool) -> None:
@@ -239,22 +243,15 @@ class TimeMachineController:
         return logit_atk, prob_u16, pred_cls
 
     def _update_window_streaks(self, prob_u16: int, cold_mutated_count: int) -> None:
-        if prob_u16 >= PROB_RED_U16:
-            self.red_prob_streak += 1
-        else:
-            self.red_prob_streak = 0
+        at_red = prob_u16 >= PROB_RED_U16
+        at_yellow = prob_u16 >= PROB_YELLOW_U16
+        at_wiper_fast = prob_u16 >= PROB_WIPER_FAST_U16
 
-        if prob_u16 < PROB_YELLOW_U16:
-            self.below_yellow_streak += 1
-        else:
-            self.below_yellow_streak = 0
-
-        if cold_mutated_count <= 0:
-            return
-        if prob_u16 >= PROB_YELLOW_U16:
+        self.red_prob_streak = (self.red_prob_streak + 1) if at_red else 0
+        self.below_yellow_streak = 0 if at_yellow else (self.below_yellow_streak + 1)
+        if cold_mutated_count > 0 and at_yellow:
             self.yellow_cold_tainted = True
-        if prob_u16 >= PROB_WIPER_FAST_U16:
-            self.yellow_destructive_strike_windows += 1
+            self.yellow_strike_windows += int(at_wiper_fast)
 
     def _enter_yellow(self) -> None:
         self.drive.pin_shadow_snapshot(use_pre_window=True, lock_worm=False)
@@ -264,7 +261,8 @@ class TimeMachineController:
         if self.first_yellow_window is None:
             self.first_yellow_window = self.window_counter
 
-    def _enter_red(self) -> None:
+    def _enter_red(self, use_pre_window: bool) -> None:
+        self.drive.pin_shadow_snapshot(use_pre_window=use_pre_window, lock_worm=True)
         self.state = GuardState.RED
         self.bmc_mctp_alert = True
         self.entered_red_count += 1
@@ -275,10 +273,10 @@ class TimeMachineController:
     def _advance_containment_state(
         self, prob_u16: int, instant_wiper_red: bool
     ) -> None:
+        k_hit = self.red_prob_streak >= self.red_hysteresis_k
         if self.state == GuardState.GREEN:
-            if self.red_prob_streak >= self.red_hysteresis_k or instant_wiper_red:
-                self.drive.pin_shadow_snapshot(use_pre_window=True, lock_worm=True)
-                self._enter_red()
+            if k_hit or instant_wiper_red:
+                self._enter_red(use_pre_window=True)
             elif prob_u16 >= PROB_YELLOW_U16:
                 self._enter_yellow()
             return
@@ -287,23 +285,16 @@ class TimeMachineController:
             return
 
         op_low = self.drive.op_free_fraction_total < self.op_emergency_floor
-        strikes = self.yellow_destructive_strike_windows
-        should_lock_red = (
-            self.red_prob_streak >= self.red_hysteresis_k
-            or strikes >= self.red_hysteresis_k
-            or instant_wiper_red
-            or op_low
-        )
-        if should_lock_red:
-            self.drive.pin_shadow_snapshot(use_pre_window=False, lock_worm=True)
-            self._enter_red()
+        strikes_hit = self.yellow_strike_windows >= self.red_hysteresis_k
+        if k_hit or strikes_hit or instant_wiper_red or op_low:
+            self._enter_red(use_pre_window=False)
             return
 
         if self.below_yellow_streak >= self.yellow_release_m and not self.yellow_cold_tainted:
             self.drive.release_shadow_snapshot()
             self.state = GuardState.GREEN
             self.below_yellow_streak = 0
-            self.yellow_destructive_strike_windows = 0
+            self.yellow_strike_windows = 0
 
     def process_io_window(
         self, commands: Sequence[HostIOCommand]

@@ -18,7 +18,12 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
-from compiler.signatures import HEADER_BITS, NUM_SIGNATURES, SIGNATURE_BANK
+from compiler.signatures import (
+    HEADER_BITS,
+    NUM_SIGNATURES,
+    SIGNATURE_BANK,
+    sig_ids,
+)
 
 SEQ_LEN = 128
 D_IN = 1060
@@ -98,6 +103,64 @@ _SIG_SPARSE_ONES = 124
 _SIG_ALL_ZERO = 126
 _SIG_ALL_ERASED = 127
 _CARRY_OFFSET = 128
+
+_CLS_BENIGN_OS = 0
+_CLS_DB_VACUUM = 1
+_CLS_ARCHIVE = 2
+_CLS_DISK_CRYPTO = 3
+_CLS_RANSOM_FAST = 4
+_CLS_RANSOM_SLOW = 5
+_CLS_WIPER = 6
+_CLS_ATTACK = 7
+
+_U_HEAD2_ARCHIVER = slice(16, 24)
+_U_HEAD3_BLAST_A = slice(32, 40)
+_U_HEAD3_BLAST_B = slice(40, 48)
+
+_U_VALID_FS = 48
+_U_VALID_DB = 49
+_U_VALID_DOC_STRUCT = 50
+_U_VALID_MEDIA_ARCH = 51
+_U_VALID_ALL = slice(48, 52)
+_U_ANNIH_FS = 52
+_U_ANNIH_SUM = slice(52, 56)
+
+_U_ARCH_STREAM_A = 56
+_U_ARCH_STREAM_B = 57
+_U_ARCH_MEDIA = 58
+_U_GRAMMAR_DROP = 59
+_U_FRESH_UNVERIFIED = 60
+_U_CRYPTO_NEW = 61
+_U_CRYPTO_OLD = 62
+
+_U_SPOOF_SUM = slice(63, 67)
+_U_TAIL_OVERWRITE_BASE = 67
+_U_TAIL_OVERWRITE_ALL = slice(67, 74)
+_U_TAIL_GROUP_A = slice(72, 74)
+_U_WIPE_TRIM = 74
+_U_WIPE_ROCKS_TRIM = 75
+_U_WIPE_ZERO_HDR = 79
+
+_U_CONV_STRIDE = slice(80, 92)
+_U_CONV_BURST = slice(92, 95)
+_U_CONV_CHURN = 95
+_U_PEAK_HEAD4_ALL = slice(96, 104)
+_U_PEAK_HEAD4_LOW = slice(96, 100)
+_U_PEAK_FORMAT = slice(116, 118)
+_U_PEAK_ZERO_WIPE = slice(118, 120)
+
+_U_PEAK_CONV = slice(120, 128)
+_U_CARRY_DAMAGE = slice(128, 136)
+
+_CARRY_ARCH_A = _CARRY_OFFSET + 8
+_CARRY_ARCH_B = _CARRY_OFFSET + 9
+_CARRY_CRYPTO_NEW = _CARRY_OFFSET + 10
+_CARRY_CRYPTO_OLD = _CARRY_OFFSET + 11
+_CARRY_CONV_BURST = _CARRY_OFFSET + 12
+
+_CARRY_TAIL_B = _CARRY_OFFSET + 13
+_CARRY_ZERO_WIPE = _CARRY_OFFSET + 14
+_CARRY_GRAMMAR_DROP = _CARRY_OFFSET + 15
 
 
 @dataclass
@@ -201,7 +264,7 @@ def build_default_lut(
         logit_val = LUT_MIN_LOGIT + (idx << LUT_STEP_SHIFT)
         scaled = max(-30.0, min(30.0, alpha * float(logit_val) + beta))
         prob = 1.0 / (1.0 + math.exp(-scaled))
-        lut[idx] = int(round(prob * 65535.0))
+        lut[idx] = round(prob * 65535.0)
     return lut
 
 
@@ -234,12 +297,30 @@ def _require_opcode(W2: np.ndarray, col: int, target_op: int) -> None:
         W2[op, col] = 1 if op == target_op else -1
 
 
+def _norm_idx(spec: object) -> object:
+    return list(spec) if isinstance(spec, tuple) else spec
+
+
+def _wire_edges(
+    mat: np.ndarray, rules: tuple[tuple[object, object, int], ...]
+) -> None:
+    """Assign ternary {-1, +1} edges from declarative (rows, cols, weight) rules."""
+    for src_rows, dst_cols, weight in rules:
+        mat[_norm_idx(src_rows), _norm_idx(dst_cols)] = weight
+
+
 def _tail_old_families() -> List[List[int]]:
-    exec_and_inv = list(range(97, 104))
-    exec_and_inv.extend([113, 116])
-    exec_and_inv.extend([117, 120])
+    exec_and_inv = [
+        *range(97, 104),
+        *sig_ids(
+            "inv_ascii_alpha_prose",
+            "inv_utf16le_bmp_text",
+            "inv_utf16be_bmp_text",
+            "inv_be32_uint_array",
+        ),
+    ]
     return [
-        list(range(0, 24)),
+        list(range(24)),
         list(range(24, 44)),
         list(range(44, 62)),
         list(range(62, 76)),
@@ -247,42 +328,67 @@ def _tail_old_families() -> List[List[int]]:
     ]
 
 
+def _strict_magic_ids() -> List[int]:
+    named_magics = sig_ids(
+        "f2fs_superblock",
+        "vmware_vmdk_kdmv",
+        "vmware_vmdk_cowd",
+        "qemu_qcow2_hdr",
+        "postgres_btree_page_8k",
+        "postgres_wal_xlog",
+        "mysql_innodb_fil_index",
+        "rocksdb_table_magic",
+        "rocksdb_sst_datablock",
+        "parquet_par1",
+        "arrow_feather_ipc",
+        "redis_rdb_snapshot",
+        "lmdb_meta_page",
+        "pdf_header",
+        "zip_ooxml_pk0304",
+        "ole2_cfb_doc",
+        "rtf_document",
+    )
+    return [
+        *range(16),
+        *named_magics,
+        *range(24, 31),
+        *range(76, 82),
+        *range(84, 94),
+        *range(97, 104),
+    ]
+
+
+def _valid_update_subfamilies() -> List[List[int]]:
+    bounds = (
+        (0, 6),
+        (6, 12),
+        (12, 20),
+        (20, 24),
+        (24, 31),
+        (31, 36),
+        (36, 44),
+        (44, 49),
+        (49, 56),
+        (56, 62),
+        (62, 69),
+        (69, 76),
+        (97, 104),
+        (112, 122),
+    )
+    return [list(range(lo_id, hi_id)) for lo_id, hi_id in bounds]
+
+
 def _compile_l2_valid_updates(
     W2: np.ndarray, b2: np.ndarray, s2: np.ndarray
 ) -> None:
     """Populate Group 1 [0..31]: valid in-place structured & container updates."""
-    subfams: List[List[int]] = [
-        list(range(0, 6)),
-        list(range(6, 12)),
-        list(range(12, 20)),
-        list(range(20, 24)),
-        list(range(24, 31)),
-        list(range(31, 36)),
-        list(range(36, 44)),
-        list(range(44, 49)),
-        list(range(49, 56)),
-        list(range(56, 62)),
-        list(range(62, 69)),
-        list(range(69, 76)),
-        list(range(97, 104)),
-        list(range(112, 122)),
-    ]
-
-    strict_grammar_gs = {0, 1, 2, 3, 4, 5, 6, 7, 12}
-    base_strict_magics = (
-        list(range(0, 16))
-        + [19, 20, 21]
-        + [23]
-        + list(range(24, 31))
-        + [32, 33, 34]
-        + [36, 37, 39]
-        + [40, 41, 43]
-        + [44, 46, 47]
-        + [48]
-        + list(range(76, 82))
-        + list(range(84, 94))
-        + list(range(97, 104))
+    subfams = _valid_update_subfamilies()
+    strict_groups = {0, 1, 2, 3, 4, 5, 6, 7, 12}
+    base_strict = _strict_magic_ids()
+    doc_strict = sig_ids(
+        "pdf_header", "zip_ooxml_pk0304", "ole2_cfb_doc", "rtf_document"
     )
+    syslog_id = sig_ids("syslog_iso8601")[0]
 
     new_all_erased = NUM_SIGNATURES + _SIG_ALL_ERASED
     new_sparse_zero = NUM_SIGNATURES + _SIG_SPARSE_ZERO
@@ -307,21 +413,20 @@ def _compile_l2_valid_updates(
             s2[col] = 1 if grp == 13 else 0
 
         if grp == 7:
-            doc_strict = [44, 46] + [47, 48]
             W2[_new_sig_rows(doc_strict), c_odd] = -1
-        elif grp in strict_grammar_gs:
-            sub_ids = sorted(set(base_strict_magics) | set(fam_ids) | {75})
+        elif grp in strict_groups:
+            sub_ids = sorted({*base_strict, *fam_ids, syslog_id})
             W2[_new_sig_rows(sub_ids), c_odd] = -1
         else:
-            W2[new_sparse_zero, c_even] = -1
-            W2[new_sparse_zero, c_odd] = -1
-            W2[new_sparse_ones, c_even] = -1
-            W2[new_sparse_ones, c_odd] = -1
+            W2[new_sparse_zero, [c_even, c_odd]] = -1
+            W2[new_sparse_ones, [c_even, c_odd]] = -1
             W2[_new_sig_rows(fam_ids), c_odd] = -1
 
-    arch_ids = list(range(76, 86))
-    media_ids = list(range(86, 97))
-    for pair_cols, fam_ids in (((28, 29), arch_ids), ((30, 31), media_ids)):
+    container_pairs = (
+        ((28, 29), list(range(76, 86))),
+        ((30, 31), list(range(86, 97))),
+    )
+    for pair_cols, fam_ids in container_pairs:
         for col in pair_cols:
             _require_opcode(W2, col, T_IS_WRITE)
             W2[T_OLD_ERASED, col] = -1
@@ -338,13 +443,24 @@ def _compile_l2_annihilation(
     W2: np.ndarray, b2: np.ndarray, s2: np.ndarray
 ) -> None:
     """Populate Group 2 [32..63]: structural annihilation & structure collapse."""
-    all_valid_new = _new_sig_rows(list(range(0, 112)))
-    flagship_old_sigs = (
-        [0, 2, 6, 20]
-        + [24, 25, 31]
-        + [36, 44, 46]
-        + [53, 64, 97]
-        + [112, 85, 86]
+    all_valid_new = _new_sig_rows(list(range(112)))
+    flagship_old_sigs = sig_ids(
+        "ntfs_mft_file0",
+        "ntfs_logfile_rstr",
+        "gpt_efi_part",
+        "vmware_vmdk_kdmv",
+        "sqlite_db_header",
+        "sqlite_btree_table_leaf",
+        "postgres_heap_page_8k",
+        "rocksdb_table_magic",
+        "pdf_header",
+        "zip_ooxml_pk0304",
+        "json_obj_space",
+        "python_import",
+        "elf64_binary",
+        "inv_ascii_msb_zero_64",
+        "unreal_steam_pak",
+        "png_ihdr",
     )
 
     for grp, sig_old in enumerate(flagship_old_sigs):
@@ -361,7 +477,14 @@ def _compile_l2_annihilation(
         b2[col] = -576
         s2[col] = 0
 
-    ent72_flagship_sigs = [0, 20, 24] + [31, 44, 64]
+    ent72_flagship_sigs = sig_ids(
+        "ntfs_mft_file0",
+        "vmware_vmdk_kdmv",
+        "sqlite_db_header",
+        "postgres_heap_page_8k",
+        "pdf_header",
+        "python_import",
+    )
     for idx, sig_old in enumerate(ent72_flagship_sigs):
         col = 48 + idx
         _require_opcode(W2, col, T_IS_WRITE)
@@ -387,7 +510,6 @@ def _compile_l2_annihilation(
             W2[T_IS_COLD_PROTECTED_A, col] = 1
             W2[T_IS_COLD_PROTECTED_B, col] = 1
             W2[T_OLD_REPEAT_HIGH, col] = 1
-
             W2[_SIG_ALL_ZERO, col] = -1
             W2[_SIG_ALL_ERASED, col] = -1
             W2[oslice, col] = 1
@@ -403,17 +525,27 @@ def _compile_l2_fresh_and_crypto(
     W2: np.ndarray, b2: np.ndarray, s2: np.ndarray
 ) -> None:
     """Populate Group 3 [64..75] (fresh streams) and Group 4 [76..83] (disk crypto)."""
-    zip_pak_ids = [46, 82] + [84, 85]
-    lsm_col_ids = [36, 37] + [39, 40]
-    media_ids = [86, 87, 89] + list(range(91, 95))
-    archive_sets = [
+    zip_pak_ids = sig_ids(
+        "zip_ooxml_pk0304", "tar_ustar_magic", "rar5_archive", "unreal_steam_pak"
+    )
+    lsm_col_ids = sig_ids(
+        "rocksdb_table_magic",
+        "rocksdb_sst_datablock",
+        "parquet_par1",
+        "arrow_feather_ipc",
+    )
+    media_ids = [
+        *sig_ids("png_ihdr", "jpeg_jfif_exif", "webp_riff"),
+        *range(91, 95),
+    ]
+    archive_sets = (
         (list(range(76, 82)), -394),
         (zip_pak_ids, -402),
         (lsm_col_ids, -412),
         (media_ids, -396),
-    ]
+    )
     degenerate_new = _new_sig_rows(
-        [_SIG_SPARSE_ZERO, _SIG_SPARSE_ONES, _SIG_ALL_ZERO] + [_SIG_ALL_ERASED]
+        [_SIG_SPARSE_ZERO, _SIG_SPARSE_ONES, _SIG_ALL_ZERO, _SIG_ALL_ERASED]
     )
 
     for idx, (mset, b_arch) in enumerate(archive_sets):
@@ -431,12 +563,11 @@ def _compile_l2_fresh_and_crypto(
         W2[T_ENT_NEW_72, col] = 1
         b2[col] = -416
 
-    verified_containers = (
-        list(range(36, 41))
-        + [46]
-        + list(range(76, 96))
-        + list(range(104, 112))
-    )
+    lsm_and_col = list(range(36, 41))
+    archives_and_media = list(range(76, 96))
+    disk_crypto = list(range(104, 112))
+    zip_sig = sig_ids("zip_ooxml_pk0304")
+    verified_containers = [*lsm_and_col, *zip_sig, *archives_and_media, *disk_crypto]
     verified_new = _new_sig_rows(verified_containers)
     for col, old_flag in ((74, T_OLD_ERASED), (75, T_OLD_ALL_ZERO)):
         _require_opcode(W2, col, T_IS_WRITE)
@@ -446,21 +577,21 @@ def _compile_l2_fresh_and_crypto(
         b2[col] = -416
         s2[col] = 4
 
-    crypto_groups = [
-        [104, 105],
-        [106, 110],
-        [107, 108],
-        [109, 111],
-    ]
-    for idx, cg in enumerate(crypto_groups):
+    crypto_groups = (
+        sig_ids("luks1_header", "luks2_primary"),
+        sig_ids("luks2_secondary", "apfs_filevault_nxsb"),
+        sig_ids("bitlocker_vol_bpb", "bitlocker_fve_meta"),
+        sig_ids("bitlocker_ntfs_bpb", "freebsd_geli_hdr"),
+    )
+    for idx, crypto_ids in enumerate(crypto_groups):
         col_new = 76 + idx
         _require_opcode(W2, col_new, T_IS_WRITE)
-        W2[_new_sig_rows(cg), col_new] = 1
+        W2[_new_sig_rows(crypto_ids), col_new] = 1
         b2[col_new] = -320
 
         col_old = 80 + idx
         _require_opcode(W2, col_old, T_IS_WRITE)
-        W2[cg, col_old] = 1
+        W2[crypto_ids, col_old] = 1
         b2[col_old] = -320
 
 
@@ -492,6 +623,39 @@ def _make_opcode_gated_pair(
     b2[c_odd] = -448
 
 
+def _primary_victim_magics() -> List[int]:
+    return sig_ids(
+        "ntfs_mft_file0",
+        "ntfs_logfile_rstr",
+        "ntfs_boot_bpb",
+        "gpt_efi_part",
+        "mbr_boot_55aa",
+        "ext4_extent_hdr",
+        "ext4_superblock",
+        "xfs_superblock_xfsb",
+        "btrfs_super_bhrfs",
+        "vmware_vmdk_kdmv",
+        "vmware_vmdk_desc",
+        "sqlite_db_header",
+        "sqlite_btree_table_leaf",
+        "postgres_heap_page_8k",
+        "mysql_innodb_fil_index",
+        "rocksdb_table_magic",
+        "parquet_par1",
+        "pdf_header",
+        "zip_ooxml_pk0304",
+        "ole2_cfb_doc",
+        "xml_declaration",
+        "html_doctype",
+        "json_obj_space",
+        "c_cpp_include",
+        "python_import",
+        "go_package_decl",
+        "elf64_binary",
+        "win_pe_mz",
+    )
+
+
 def _compile_l2_mimicry_and_wipes(
     W2: np.ndarray,
     b2: np.ndarray,
@@ -509,9 +673,16 @@ def _compile_l2_mimicry_and_wipes(
         W2[_SIG_ALL_ERASED, col] = -1
         b2[col] = -576
 
-    spoof_sig_ids = [86, 46, 44] + [_SIG_ALL_ZERO, 112, 118]
-    for offset, sig_id in enumerate(spoof_sig_ids):
-        W2[NUM_SIGNATURES + sig_id, 84 + offset] = 1
+    spoof_sig_ids = sig_ids(
+        "png_ihdr",
+        "zip_ooxml_pk0304",
+        "pdf_header",
+        "exact_all_zero_64b",
+        "inv_ascii_msb_zero_64",
+        "inv_le32_uint_array",
+    )
+    for offset, sig_idx in enumerate(spoof_sig_ids):
+        W2[NUM_SIGNATURES + sig_idx, 84 + offset] = 1
 
     compressed_old = list(range(76, 97))
     for idx, oslice in enumerate(_tail_old_families()):
@@ -537,28 +708,16 @@ def _compile_l2_mimicry_and_wipes(
         b2[col] = -193
         s2[col] = 0
 
-    primary_victim_magics = (
-        [0, 2, 4, 6, 7, 9]
-        + [10, 12, 15]
-        + [20, 22, 24]
-        + [25, 31, 34]
-        + [36, 39, 44]
-        + [46, 47, 49]
-        + [51, 53, 62]
-        + [64, 69]
-        + [97, 98]
+    fs_db_trim = [*range(36), *range(39, 44)]
+    rocks_trim = sig_ids(
+        "rocksdb_table_magic", "rocksdb_sst_datablock", "rocksdb_wal_record"
     )
-    fs_db_trim = list(range(0, 36)) + list(range(39, 44))
-    wz_targets = sorted(set(list(range(0, 44)) + primary_victim_magics))
+    wz_targets = sorted({*range(44), *_primary_victim_magics()})
 
     _make_opcode_gated_pair(W2, b2, s2, 102, 103, T_IS_TRIM, fs_db_trim, 2)
-    _make_opcode_gated_pair(
-        W2, b2, s2, 104, 105, T_IS_TRIM, list(range(44, 122)), 2
-    )
-    _make_opcode_gated_pair(W2, b2, s2, 106, 107, T_IS_TRIM, [36, 37, 38], 1)
-    _make_opcode_gated_pair(
-        W2, b2, s2, 108, 109, T_IS_WRITE_ZEROES, wz_targets, 2
-    )
+    _make_opcode_gated_pair(W2, b2, s2, 104, 105, T_IS_TRIM, list(range(44, 122)), 2)
+    _make_opcode_gated_pair(W2, b2, s2, 106, 107, T_IS_TRIM, rocks_trim, 1)
+    _make_opcode_gated_pair(W2, b2, s2, 108, 109, T_IS_WRITE_ZEROES, wz_targets, 2)
 
     new_zero_hdr = NUM_SIGNATURES + _SIG_ALL_ZERO
     new_non_zero = _new_sig_rows(non_zero_magics)
@@ -599,13 +758,13 @@ def _compile_l2_passthrough(
         b2[col] = 64
         s2[col] = 1
 
-    coarse_old = [
-        list(range(0, 24)),
+    coarse_old = (
+        list(range(24)),
         list(range(24, 44)),
-        list(range(44, 76)) + list(range(112, 118)),
+        [*range(44, 76), *range(112, 118)],
         list(range(76, 97)),
-        list(range(97, 104)) + list(range(118, 122)),
-    ]
+        [*range(97, 104), *range(118, 122)],
+    )
     for idx, oids in enumerate(coarse_old):
         col = 123 + idx
         W2[T_OLD_ERASED, col] = -1
@@ -689,6 +848,27 @@ def _compile_l3_heads_rmw_and_archiver(
         WO[col, col] = 1
 
 
+def _blast_head_groups() -> tuple[tuple[List[int], ...], tuple[List[int], ...]]:
+    doc_tail_even = (94, 96)
+    doc_collapse_even = (58, 60)
+    doc_tail_odd = (95, 97)
+    doc_collapse_odd = (59, 61)
+
+    fs_pos = [*range(32, 36), 90, 54]
+    db_pos = [*range(36, 39), 92, 56]
+    doc_pos = [*range(39, 42), *doc_tail_even, *doc_collapse_even]
+    arch_pos = list(range(46, 48))
+    exec_pos = [44, 45, 98, 62]
+    pos_groups = (fs_pos, db_pos, doc_pos, arch_pos, exec_pos)
+
+    fs_neg = [91, 55]
+    db_neg = [93, 57]
+    doc_neg = [*doc_tail_odd, *doc_collapse_odd]
+    exec_neg = [99, 63]
+    neg_groups = (fs_neg, db_neg, doc_neg, [], exec_neg)
+    return pos_groups, neg_groups
+
+
 def _compile_l3_heads_blast_and_spoof(
     WQ: np.ndarray,
     bQ: np.ndarray,
@@ -700,29 +880,20 @@ def _compile_l3_heads_blast_and_spoof(
     sO: np.ndarray,
 ) -> None:
     """Configure Head 3 [32..47] (blast radius) and Head 4 [48..63] (spoof)."""
-    fs_pos = list(range(32, 36)) + list((90, 54))
-    db_pos = list(range(36, 39)) + list((92, 56))
-    doc_pos = (
-        list(range(39, 42))
-        + list((94, 96))
-        + list((58, 60))
-    )
-    arch_pos = list((46, 47))
-    exec_pos = list((44, 45)) + list((98, 62))
-    dest_pos_coarse = [fs_pos, db_pos, doc_pos, arch_pos, exec_pos]
-
-    fs_neg = list((91, 55))
-    db_neg = list((93, 57))
-    doc_neg = list((95, 97)) + list((59, 61))
-    exec_neg = list((99, 63))
-    dest_neg_coarse = [fs_neg, db_neg, doc_neg, [], exec_neg]
+    dest_pos_coarse, dest_neg_coarse = _blast_head_groups()
 
     for grp in range(5):
         other_pos = [
-            ch for other in range(5) if other != grp for ch in dest_pos_coarse[other]
+            chan
+            for other in range(5)
+            if other != grp
+            for chan in dest_pos_coarse[other]
         ]
         other_neg = [
-            ch for other in range(5) if other != grp for ch in dest_neg_coarse[other]
+            chan
+            for other in range(5)
+            if other != grp
+            for chan in dest_neg_coarse[other]
         ]
         for rail in (32 + grp, 37 + grp):
             WK[dest_pos_coarse[grp], rail] = 1
@@ -738,12 +909,13 @@ def _compile_l3_heads_blast_and_spoof(
             WV[dest_pos_coarse[grp], rail] = 1
             WV[dest_neg_coarse[grp], rail] = -1
 
-    for col in range(32, 40):
-        WO[32:42, col] = 1
-        sO[col] = 1
-    for col in range(40, 48):
-        WO[32:37, col] = 1
-        bO[col] = -20
+    head3_wide = slice(32, 40)
+    head3_tight = slice(40, 48)
+    head4_all = slice(48, 64)
+    WO[32:42, head3_wide] = 1
+    sO[head3_wide] = 1
+    WO[32:37, head3_tight] = 1
+    bO[head3_tight] = -20
 
     spoof_channels = list(range(84, 90))
     for s_idx, ch_spoof in enumerate(spoof_channels):
@@ -758,11 +930,9 @@ def _compile_l3_heads_blast_and_spoof(
         WK[123 + grp, dim] = 1
         WV[123 + grp, dim] = 1
 
-    for col in range(59, 64):
-        WV[spoof_channels, col] = 1
-
-    WO[48:64, 48:64] = 1
-    sO[48:64] = 1
+    WV[spoof_channels, 59:64] = 1
+    WO[head4_all, head4_all] = 1
+    sO[head4_all] = 1
 
 
 def _compile_l3_residual(WR: np.ndarray, sR: np.ndarray) -> None:
@@ -773,97 +943,58 @@ def _compile_l3_residual(WR: np.ndarray, sR: np.ndarray) -> None:
             WR[2 * grp, out_col] = 1
             WR[2 * grp + 1, out_col] = -1
 
-    WR[32:36, 4] = 1
-    WR[36:39, 5] = 1
-    WR[39:48, 6] = 1
-    WR[48:54, 7] = 1
+    strict_odd_rows = [2 * grp + 1 for grp in (*range(8), 12)]
+    direct_rules = (
+        (slice(32, 36), 4, 1),
+        (slice(36, 39), 5, 1),
+        (slice(39, 48), 6, 1),
+        (slice(48, 54), 7, 1),
+        ((64, 65, 68, 69), 8, 1),
+        ((66, 70), 9, 1),
+        ((67, 71), 10, 1),
+        (strict_odd_rows, 11, 1),
+        ((74, 75), 12, 1),
+        (slice(76, 80), 13, 1),
+        (slice(80, 84), 14, 1),
+        ((84, 85), 15, 1),
+        (86, 16, 1),
+        (87, 17, 1),
+        ((88, 89), 18, 1),
+        ((102, 104), 26, 1),
+        ((103, 105), 26, -1),
+        (106, 27, 1),
+        (107, 27, -1),
+        (100, 28, 1),
+        (101, 29, 1),
+        (108, 30, 1),
+        (109, 30, -1),
+        ((110, 111), 31, 1),
+    )
+    _wire_edges(WR, direct_rules)
+    sR[7] = 1
+    sR[11] = 1
+
     for idx in range(5):
         WR[54 + 2 * idx, 7] = 1
         WR[55 + 2 * idx, 7] = -1
-    sR[7] = 1
+        even_rows = [90 + 2 * idx, 54 + 2 * idx]
+        odd_rows = [91 + 2 * idx, 55 + 2 * idx]
+        WR[even_rows, 19 + idx] = 1
+        WR[odd_rows, 19 + idx] = -1
+        for summary_col in (24, 25):
+            WR[even_rows, summary_col] = 1
+            WR[odd_rows, summary_col] = -1
 
-    for ch in (64, 65, 68):
-        WR[ch, 8] = 1
-    WR[69, 8] = 1
-    WR[[66, 70], 9] = 1
-    WR[[67, 71], 10] = 1
-
-    strict_odd_groups = list(range(0, 8)) + [12]
-    for grp in strict_odd_groups:
-        WR[2 * grp + 1, 11] = 1
-    sR[11] = 1
-
-    WR[[74, 75], 12] = 1
-    WR[76:80, 13] = 1
-    WR[80:84, 14] = 1
-
-    WR[[84, 85], 15] = 1
-    WR[86, 16] = 1
-    WR[87, 17] = 1
-    WR[[88, 89], 18] = 1
-
-    for idx in range(5):
-        WR[90 + 2 * idx, 19 + idx] = 1
-        WR[90 + 2 * idx + 1, 19 + idx] = -1
-        WR[54 + 2 * idx, 19 + idx] = 1
-        WR[54 + 2 * idx + 1, 19 + idx] = -1
-
-    for col in (24, 25):
-        for idx in range(5):
-            WR[90 + 2 * idx, col] = 1
-            WR[90 + 2 * idx + 1, col] = -1
-            WR[54 + 2 * idx, col] = 1
-            WR[54 + 2 * idx + 1, col] = -1
-        WR[32:54, col] = 1
-        sR[col] = 1
-
-    WR[[102, 104], 26] = 1
-    WR[[103, 105], 26] = -1
-    WR[106, 27] = 1
-    WR[107, 27] = -1
-
-    WR[100, 28] = 1
-    WR[101, 29] = 1
-    WR[108, 30] = 1
-    WR[109, 30] = -1
-    WR[[110, 111], 31] = 1
+    WR[32:54, [24, 25]] = 1
+    sR[24:26] = 1
 
 
-def _compile_l3_stride_conv() -> tuple[
-    np.ndarray, np.ndarray, np.ndarray, np.ndarray
-]:
-    """Compile Layer 3B Walsh-Hadamard & periodic stride 1D conv bank (16x16x48)."""
-    collapse_tail = [56, 57, 58] + [59, 61]
-    conv_in_idx = np.array(
-        list(range(32, 48))
-        + list(range(90, 100))
-        + list(range(84, 90))
-        + [74, 75]
-        + list(range(102, 106))
-        + [54, 55]
-        + [112, 60, 114]
-        + collapse_tail,
-        dtype=np.uint8,
-    )
-    assert conv_in_idx.shape == (CONV_IN_CHANNELS,)
-
-    W_conv = np.zeros(
-        (CONV_OUT_CHANNELS, CONV_KERNEL, CONV_IN_CHANNELS), dtype=np.int8
-    )
-    b_conv = np.zeros(CONV_OUT_CHANNELS, dtype=np.int32)
-    s_conv = np.zeros(CONV_OUT_CHANNELS, dtype=np.uint8)
-
-    dest_annih = list(range(0, 16)) + list(range(26, 32))
-    dest_even = (
-        list(range(16, 26, 2))
-        + list((38, 43))
-        + list((45, 41))
-    )
-    dest_odd = (
-        list(range(17, 27, 2))
-        + list((39, 44))
-        + list((46, 47))
-    )
+def _populate_walsh_stride_taps(W_conv: np.ndarray) -> None:
+    collapse_even_taps = (38, 43, 45, 41)
+    collapse_odd_taps = (39, 44, 46, 47)
+    dest_annih = [*range(16), *range(26, 32)]
+    dest_even = [*range(16, 26, 2), *collapse_even_taps]
+    dest_odd = [*range(17, 27, 2), *collapse_odd_taps]
 
     def set_dest_tap(filt: int, lag: int, sign: int) -> None:
         W_conv[filt, lag, dest_annih] = sign
@@ -889,10 +1020,10 @@ def _compile_l3_stride_conv() -> tuple[
         set_dest_tap(5, lag + 1, 1)
         set_dest_tap(5, lag + 3, -1)
 
-    w4_wave_a = [1, 1, -1, -1] * 4
-    w4_wave_b = [1, -1, -1, 1] * 4
-    w8_wave = ([1] * 4 + [-1] * 4) * 2
-    w16_wave = [1] * 8 + [-1] * 8
+    w4_wave_a = (1, 1, -1, -1) * 4
+    w4_wave_b = (1, -1, -1, 1) * 4
+    w8_wave = (1, 1, 1, 1, -1, -1, -1, -1) * 2
+    w16_wave = (*(1,) * 8, *(-1,) * 8)
 
     for lag in range(16):
         set_dest_tap(6, lag, w4_wave_a[lag])
@@ -906,21 +1037,52 @@ def _compile_l3_stride_conv() -> tuple[
         set_dest_tap(9, lag + 1, 1)
         set_dest_tap(9, lag + 5, -1)
 
+
+def _compile_l3_stride_conv() -> tuple[
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray
+]:
+    """Compile Layer 3B Walsh-Hadamard & periodic stride 1D conv bank (16x16x48)."""
+    conv_channels = [
+        *range(32, 48),
+        *range(90, 100),
+        *range(84, 90),
+        74,
+        75,
+        *range(102, 106),
+        54,
+        55,
+        112,
+        60,
+        114,
+        *range(56, 60),
+        61,
+    ]
+    conv_in_idx = np.array(conv_channels, dtype=np.uint8)
+    assert conv_in_idx.shape == (CONV_IN_CHANNELS,)
+
+    W_conv = np.zeros(
+        (CONV_OUT_CHANNELS, CONV_KERNEL, CONV_IN_CHANNELS), dtype=np.int8
+    )
+    b_conv = np.zeros(CONV_OUT_CHANNELS, dtype=np.int32)
+    s_conv = np.zeros(CONV_OUT_CHANNELS, dtype=np.uint8)
+
+    _populate_walsh_stride_taps(W_conv)
     b_conv[0:8] = -16
     b_conv[8:12] = -12
     s_conv[0:12] = 2
 
+    fresh_pair = slice(32, 34)
     W_conv[12, 2, 40] = 1
-    W_conv[12, 1, 32:34] = 1
+    W_conv[12, 1, fresh_pair] = 1
     W_conv[12, 0, 42] = 1
     b_conv[12] = -132
 
     W_conv[13, 0, 42] = 1
-    W_conv[13, 1:9, 32:34] = 1
+    W_conv[13, 1:9, fresh_pair] = 1
     b_conv[13] = -65
 
     W_conv[14, 0, 42] = 1
-    W_conv[14, 8:16, 32:34] = 1
+    W_conv[14, 8:16, fresh_pair] = 1
     b_conv[14] = -65
 
     W_conv[15, :, [34, 36]] = 1
@@ -931,30 +1093,7 @@ def _compile_l3_stride_conv() -> tuple[
     return conv_in_idx, W_conv, b_conv, s_conv
 
 
-def _compile_layer3() -> tuple[
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-]:
+def _compile_layer3() -> tuple[np.ndarray, ...]:
     """Compile Layer 3A (causal attention + residual) and Layer 3B (stride conv)."""
     WQ = np.zeros((L2_OUT, ATTN_DIM), dtype=np.int8)
     bQ = np.zeros(ATTN_DIM, dtype=np.int32)
@@ -981,9 +1120,9 @@ def _compile_layer3() -> tuple[
     _compile_l3_residual(WR, sR)
     conv_in_idx, W_conv, b_conv, s_conv = _compile_l3_stride_conv()
 
-    theta_attn = np.array([30_720, 32, 32] + [64], dtype=np.int32)
-    s_attn_score = np.array([5, 2, 3, 3], dtype=np.uint8)
-    s_attn_ctx = np.array([6, 4, 4, 4], dtype=np.uint8)
+    theta_attn = np.array((30_720, 32, 32, 64), dtype=np.int32)
+    s_attn_score = np.array((5, 2, 3, 3), dtype=np.uint8)
+    s_attn_ctx = np.array((6, 4, 4, 4), dtype=np.uint8)
 
     return (
         WQ, bQ, sQ,
@@ -1001,49 +1140,50 @@ def _compile_l4_pool_and_carry() -> tuple[
 ]:
     """Configure sum-pool shifts s_pool and 16-channel recurrent carry parameters."""
     s_pool = np.full(96, 4, dtype=np.uint8)
-    s_pool[0:48] = 3
-
-    s_pool[48:52] = 4
-    s_pool[52:56] = 3
-    s_pool[56:60] = 2
-    s_pool[60] = 3
-    s_pool[61:63] = 1
-    s_pool[63:74] = 2
-    s_pool[74:76] = 3
-    s_pool[76:79] = 2
-    s_pool[79] = 0
-
-    s_pool[80:96] = 2
-
-    carry_tail_idx = (
-        list((56, 57, 61))
-        + list((62, 93, 73))
-        + list((79, 59))
+    pool_shift_ranges = (
+        (slice(0, 48), 3),
+        (_U_VALID_ALL, 4),
+        (_U_ANNIH_SUM, 3),
+        (slice(56, 60), 2),
+        (_U_FRESH_UNVERIFIED, 3),
+        (slice(61, 63), 1),
+        (slice(63, 74), 2),
+        (slice(74, 76), 3),
+        (slice(76, 79), 2),
+        (_U_WIPE_ZERO_HDR, 0),
+        (slice(80, 96), 2),
     )
-    carry_src_idx = np.array(
-        list((72,) * 4) + list((73,) * 4) + carry_tail_idx, dtype=np.uint8
+    for span, shift_val in pool_shift_ranges:
+        s_pool[span] = shift_val
+
+    carry_tail_sources = (
+        _U_ARCH_STREAM_A,
+        _U_ARCH_STREAM_B,
+        _U_CRYPTO_NEW,
+        _U_CRYPTO_OLD,
+        93,
+        73,
+        _U_WIPE_ZERO_HDR,
+        _U_GRAMMAR_DROP,
     )
-    carry_src_gain = np.array(
-        list((10,) * 8) + list((16,) * 4) + list((8, 6, 8, 3)), dtype=np.uint8
-    )
+    carry_sources = (*(72,) * 4, *(73,) * 4, *carry_tail_sources)
+    carry_gains = (*(10,) * 8, *(16,) * 4, 8, 6, 8, 3)
+    carry_caps = (*(90,) * 8, *(127,) * 4, 96, *(127,) * 3)
+
+    carry_src_idx = np.array(carry_sources, dtype=np.uint8)
+    carry_src_gain = np.array(carry_gains, dtype=np.uint8)
     carry_src_shift = np.zeros(CARRY_DIM, dtype=np.uint8)
-    carry_src_cap = np.array(
-        list((90,) * 8)
-        + list((127,) * 4)
-        + list((96,))
-        + list((127,) * 3),
-        dtype=np.uint8,
-    )
+    carry_src_cap = np.array(carry_caps, dtype=np.uint8)
     return s_pool, carry_src_idx, carry_src_gain, carry_src_shift, carry_src_cap
 
 
-def _suppress_benign_archiver(W4a: np.ndarray, cols: tuple[int, ...]) -> None:
+def _suppress_benign_archiver(W4a: np.ndarray, spans: tuple[slice, ...]) -> None:
     """Apply Head-2 archiver, verified archive/SST, and session carry suppression."""
-    for col in cols:
-        W4a[16:24, col] = -1
-        W4a[56:58, col] = -1
-        W4a[_CARRY_OFFSET + 8, col] = -1
-        W4a[_CARRY_OFFSET + 9, col] = -1
+    arch_carry = [_CARRY_ARCH_A, _CARRY_ARCH_B]
+    for span in spans:
+        W4a[_U_HEAD2_ARCHIVER, span] = -1
+        W4a[56:58, span] = -1
+        W4a[arch_carry, span] = -1
 
 
 def _compile_l4_hidden() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1052,95 +1192,112 @@ def _compile_l4_hidden() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     b4a = np.zeros(L4_HID, dtype=np.int32)
     s4a = np.zeros(L4_HID, dtype=np.uint8)
 
-    W4a[[48, 50], 0:2] = 1
-    W4a[49, 2:4] = 1
-    W4a[[57, 75, _CARRY_OFFSET + 9], 4] = 1
-    s4a[4] = 1
+    sleeper_pos = [*range(12, 16), 35, 36]
+    sleeper_neg = [*range(37, 40), *range(58, 61)]
+    crypto_all = [_U_CRYPTO_NEW, _U_CRYPTO_OLD, _CARRY_CRYPTO_NEW, _CARRY_CRYPTO_OLD]
+    crypto_primary = [_U_CRYPTO_NEW, _U_CRYPTO_OLD, _CARRY_CRYPTO_NEW]
+    zero_wipe_inputs = [78, _U_WIPE_ZERO_HDR, 118, 119, _CARRY_ZERO_WIPE]
+    hybrid_wipe_inputs = [
+        _U_ANNIH_FS,
+        _U_TAIL_OVERWRITE_BASE,
+        _U_WIPE_TRIM,
+        _U_WIPE_ZERO_HDR,
+        _U_CONV_CHURN,
+        _CARRY_ZERO_WIPE,
+    ]
+    grammar_drop_inputs = [
+        _U_GRAMMAR_DROP,
+        73,
+        _CARRY_TAIL_B,
+        _CARRY_GRAMMAR_DROP,
+    ]
 
-    W4a[[51, 58], 5] = 1
-    W4a[56, 6:8] = 1
-    W4a[16:24, 6:8] = 1
-    s4a[6:8] = 1
-    W4a[[_CARRY_OFFSET + 8, _CARRY_OFFSET + 9], 8] = 1
-    s4a[8] = 1
+    h4_burst = slice(44, 47)
+    h4_burst_and_trim = slice(44, 48)
+    h4_format = slice(48, 52)
+    h4_zero_wipe = slice(52, 55)
+    h4_hybrid_wipe = slice(55, 58)
+    h4_grammar_drop = slice(61, 64)
 
-    luks_carry = [_CARRY_OFFSET + 10, _CARRY_OFFSET + 11]
-    W4a[[61, 62] + luks_carry, 9:11] = 1
-    s4a[9:11] = 1
-    W4a[[61, 62, _CARRY_OFFSET + 10], 11] = 1
-    s4a[11] = 2
-
-    W4a[72:74, 16:18] = 1
-    W4a[0:4, 17] = -1
+    hidden_rules = (
+        ((_U_VALID_FS, _U_VALID_DOC_STRUCT), slice(0, 2), 1),
+        (_U_VALID_DB, slice(2, 4), 1),
+        ((_U_ARCH_STREAM_B, _U_WIPE_ROCKS_TRIM, _CARRY_ARCH_B), 4, 1),
+        ((_U_VALID_MEDIA_ARCH, _U_ARCH_MEDIA), 5, 1),
+        (_U_ARCH_STREAM_A, slice(6, 8), 1),
+        (_U_HEAD2_ARCHIVER, slice(6, 8), 1),
+        ((_CARRY_ARCH_A, _CARRY_ARCH_B), 8, 1),
+        (crypto_all, slice(9, 11), 1),
+        (crypto_primary, 11, 1),
+        (_U_TAIL_GROUP_A, slice(16, 18), 1),
+        (slice(0, 4), 17, -1),
+        (_U_TAIL_OVERWRITE_ALL, slice(23, 26), 1),
+        (_U_ANNIH_SUM, slice(23, 26), 1),
+        (_U_HEAD3_BLAST_A, 26, 1),
+        (_U_HEAD3_BLAST_B, 27, 1),
+        (slice(67, 72), 28, 1),
+        (_U_SPOOF_SUM, 29, 1),
+        (_U_PEAK_HEAD4_ALL, 30, 1),
+        (_U_SPOOF_SUM, 31, 1),
+        (_U_PEAK_HEAD4_LOW, 31, 1),
+        (_U_CONV_STRIDE, slice(32, 34), 1),
+        (_U_TAIL_GROUP_A, 33, -1),
+        (_U_PEAK_CONV, 34, 1),
+        (_U_CARRY_DAMAGE, sleeper_pos, 1),
+        (_U_CARRY_DAMAGE, sleeper_neg, 1),
+        (_U_CARRY_DAMAGE, slice(40, 44), 1),
+        (_U_CONV_BURST, h4_burst, 1),
+        (_CARRY_CONV_BURST, h4_burst, 1),
+        (_U_WIPE_TRIM, 47, 1),
+        (_U_PEAK_FORMAT, h4_format, 1),
+        (zero_wipe_inputs, h4_zero_wipe, 1),
+        (hybrid_wipe_inputs, h4_hybrid_wipe, 1),
+        (grammar_drop_inputs, h4_grammar_drop, 1),
+        (_U_VALID_ALL, h4_grammar_drop, -1),
+    )
+    _wire_edges(W4a, hidden_rules)
 
     for idx in range(5):
-        W4a[67 + idx, 18 + idx] = 1
-        W4a[52 + min(idx, 3), 18 + idx] = 1
-    W4a[67:74, 23:26] = 1
-    W4a[52:56, 23:26] = 1
-    s4a[23:26] = 1
+        W4a[_U_TAIL_OVERWRITE_BASE + idx, 18 + idx] = 1
+        W4a[_U_ANNIH_FS + min(idx, 3), 18 + idx] = 1
 
-    W4a[32:40, 26] = 1
-    W4a[40:48, 27] = 1
-    s4a[26:28] = 1
-    W4a[67:72, 28] = 1
-    b4a[28] = -16
+    _suppress_benign_archiver(
+        W4a, (h4_burst_and_trim, h4_hybrid_wipe, h4_grammar_drop)
+    )
 
-    W4a[63:67, 29] = 1
-    W4a[96:104, 30] = 1
-    s4a[30] = 2
-    W4a[63:67, 31] = 1
-    W4a[96:100, 31] = 1
-    s4a[31] = 1
+    shift_specs = (
+        (4, 1),
+        (slice(6, 9), 1),
+        (slice(9, 11), 1),
+        (11, 2),
+        (slice(23, 28), 1),
+        (30, 2),
+        (31, 1),
+        (slice(32, 35), 2),
+        (sleeper_pos, 3),
+        (sleeper_neg, 3),
+        (h4_burst, 1),
+        (h4_format, 1),
+        (h4_hybrid_wipe, 1),
+    )
+    for cols, shift_val in shift_specs:
+        s4a[_norm_idx(cols)] = shift_val
 
-    W4a[80:92, 32:34] = 1
-    W4a[72:74, 33] = -1
-    s4a[32:34] = 2
-    W4a[120:128, 34] = 1
-    b4a[34] = -24
-    s4a[34] = 2
-
-    sleeper_pos = list(range(12, 16)) + list((35, 36))
-    sleeper_neg = list(range(37, 40)) + list(range(58, 61))
-    W4a[128:136, sleeper_pos] = 1
-    b4a[sleeper_pos] = -40
-    s4a[sleeper_pos] = 3
-    W4a[128:136, sleeper_neg] = 1
-    b4a[sleeper_neg] = -104
-    s4a[sleeper_neg] = 3
-
-    W4a[128:136, 40:44] = 1
-    b4a[40:44] = -728
-
-    W4a[92:95, 44:47] = 1
-    W4a[_CARRY_OFFSET + 12, 44:47] = 1
-    _suppress_benign_archiver(W4a, (44, 45, 46))
-    b4a[44:47] = -12
-    s4a[44:47] = 1
-
-    W4a[74, 47] = 1
-    _suppress_benign_archiver(W4a, (47,))
-    b4a[47] = -48
-
-    W4a[116:118, 48:52] = 1
-    b4a[48:52] = -64
-    s4a[48:52] = 1
-
-    W4a[[78, 79], 52:55] = 1
-    W4a[[118, 119, _CARRY_OFFSET + 14], 52:55] = 1
-    b4a[52:55] = -32
-
-    W4a[[52, 67, 74], 55:58] = 1
-    W4a[[79, 95, _CARRY_OFFSET + 14], 55:58] = 1
-    _suppress_benign_archiver(W4a, (55, 56, 57))
-    b4a[55:58] = -36
-    s4a[55:58] = 1
-
-    W4a[[59, 73], 61:64] = 1
-    W4a[[_CARRY_OFFSET + 13, _CARRY_OFFSET + 15], 61:64] = 1
-    W4a[48:52, 61:64] = -1
-    _suppress_benign_archiver(W4a, (61, 62, 63))
-    b4a[61:64] = -64
+    bias_specs = (
+        (28, -16),
+        (34, -24),
+        (sleeper_pos, -40),
+        (sleeper_neg, -104),
+        (slice(40, 44), -728),
+        (h4_burst, -12),
+        (47, -48),
+        (h4_format, -64),
+        (h4_zero_wipe, -32),
+        (h4_hybrid_wipe, -36),
+        (h4_grammar_drop, -64),
+    )
+    for cols, bias_val in bias_specs:
+        b4a[_norm_idx(cols)] = bias_val
 
     return W4a, b4a, s4a
 
@@ -1150,53 +1307,49 @@ def _compile_l4_logits() -> tuple[np.ndarray, np.ndarray]:
     W4b = np.zeros((L4_HID, L4_OUT), dtype=np.int8)
     b4b = np.zeros(L4_OUT, dtype=np.int32)
 
-    W4b[0:2, 0] = 1
-    W4b[18:58, 0] = -1
-    W4b[61:64, 0] = -1
-    b4b[0] = 16
+    logit_rules = (
+        (slice(0, 2), _CLS_BENIGN_OS, 1),
+        (slice(18, 58), _CLS_BENIGN_OS, -1),
+        (slice(61, 64), _CLS_BENIGN_OS, -1),
+        (slice(2, 5), _CLS_DB_VACUUM, 1),
+        (slice(18, 58), _CLS_DB_VACUUM, -1),
+        (slice(61, 64), _CLS_DB_VACUUM, -1),
+        (slice(5, 9), _CLS_ARCHIVE, 1),
+        (slice(18, 44), _CLS_ARCHIVE, -1),
+        (slice(9, 12), _CLS_DISK_CRYPTO, 1),
+        (16, _CLS_RANSOM_FAST, 1),
+        (17, _CLS_RANSOM_FAST, -1),
+        (slice(18, 32), _CLS_RANSOM_FAST, 1),
+        (slice(61, 64), _CLS_RANSOM_FAST, 1),
+        (11, _CLS_RANSOM_FAST, -1),
+        ((32, 34), _CLS_RANSOM_SLOW, 1),
+        (33, _CLS_RANSOM_SLOW, -1),
+        (slice(12, 16), _CLS_RANSOM_SLOW, 1),
+        (slice(35, 37), _CLS_RANSOM_SLOW, 1),
+        (slice(37, 40), _CLS_RANSOM_SLOW, -1),
+        (slice(58, 61), _CLS_RANSOM_SLOW, -1),
+        (slice(40, 47), _CLS_RANSOM_SLOW, 1),
+        (slice(61, 64), _CLS_RANSOM_SLOW, 1),
+        (11, _CLS_RANSOM_SLOW, -1),
+        (slice(47, 58), _CLS_WIPER, 1),
+        (slice(0, 9), _CLS_ATTACK, -1),
+        (11, _CLS_ATTACK, -1),
+        ((16, 32, 34), _CLS_ATTACK, 1),
+        ((17, 33), _CLS_ATTACK, -1),
+        (slice(18, 32), _CLS_ATTACK, 1),
+        (slice(12, 16), _CLS_ATTACK, 1),
+        (slice(35, 37), _CLS_ATTACK, 1),
+        (slice(37, 40), _CLS_ATTACK, -1),
+        (slice(58, 61), _CLS_ATTACK, -1),
+        (slice(40, 58), _CLS_ATTACK, 1),
+        (slice(61, 64), _CLS_ATTACK, 1),
+    )
+    _wire_edges(W4b, logit_rules)
 
-    W4b[2:5, 1] = 1
-    W4b[18:58, 1] = -1
-    W4b[61:64, 1] = -1
-    b4b[1] = 8
-
-    W4b[5:9, 2] = 1
-    W4b[18:44, 2] = -1
-    b4b[2] = 8
-
-    W4b[9:12, 3] = 1
-    b4b[3] = 4
-
-    W4b[16, 4] = 1
-    W4b[17, 4] = -1
-    W4b[18:32, 4] = 1
-    W4b[61:64, 4] = 1
-    W4b[11, 4] = -1
-
-    W4b[[32, 34], 5] = 1
-    W4b[33, 5] = -1
-    W4b[12:16, 5] = 1
-    W4b[35:37, 5] = 1
-    W4b[37:40, 5] = -1
-    W4b[58:61, 5] = -1
-    W4b[40:47, 5] = 1
-    W4b[61:64, 5] = 1
-    W4b[11, 5] = -1
-
-    W4b[47:58, 6] = 1
-
-    W4b[0:9, 7] = -1
-    W4b[11, 7] = -1
-    W4b[[16, 32, 34], 7] = 1
-    W4b[[17, 33], 7] = -1
-    W4b[18:32, 7] = 1
-    W4b[12:16, 7] = 1
-    W4b[35:37, 7] = 1
-    W4b[37:40, 7] = -1
-    W4b[58:61, 7] = -1
-    W4b[40:58, 7] = 1
-    W4b[61:64, 7] = 1
-
+    b4b[_CLS_BENIGN_OS] = 16
+    b4b[_CLS_DB_VACUUM] = 8
+    b4b[_CLS_ARCHIVE] = 8
+    b4b[_CLS_DISK_CRYPTO] = 4
     return W4b, b4b
 
 

@@ -90,7 +90,7 @@ typedef struct ssd_guard_ctx {
     /* Final 8 raw integer logits (0..6 classes, 7 = Destructive_Intent_Logit) */
     int32_t logits[SSD_GUARD_L4_OUT];
 
-    /* Unpacked single-column ternary weight scratchpad (max 1056 trits = 1,056 B) */
+    /* Unpacked single-column ternary weight scratchpad (max 1060 trits = 1,060 B) */
     int8_t w_col[SSD_GUARD_D_IN];
 
     /* Convolution per-channel sequence accumulator scratchpad (128 * 4 = 512 B) */
