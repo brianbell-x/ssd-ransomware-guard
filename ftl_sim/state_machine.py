@@ -362,3 +362,16 @@ class TimeMachineController:
         self._clear_latches()
         self.engine.reset_state()
         return verified, total, ubl_bytes
+
+    def confirmed_release(self) -> None:
+        """Operator confirmation of a quarantine: keep the live map and resume I/O.
+
+        The post-RED release path for legitimate in-place rewrites (recompression,
+        restore-over-existing, snapshot commit). Without it, any such job is reverted by
+        `authenticated_rollback`, which is the false-positive path measured in
+        `live_testbench/test_inplace_benign_gate.py`. An unconfirmed RED still rolls back.
+        """
+        self.drive.release_snapshot_keep_live()
+        self._clear_latches()
+        self.bmc_mctp_alert = False
+        self.engine.reset_state()

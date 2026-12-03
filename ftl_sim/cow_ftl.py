@@ -422,6 +422,28 @@ class CoWFTLDrive:
         self.ppn_pinned.fill(False)
         self._sync_reclaim_counts()
 
+    def release_snapshot_keep_live(self) -> None:
+        """Host-confirmed dismissal of a quarantine: adopt the current map, drop the pre-image.
+
+        Added for the in-place-compression false positive: when the operator confirms that
+        the suspicious burst was a legitimate job (``zstd --rm``, ``borg restore``, a VM
+        snapshot commit), the drive must resume normal I/O and keep what the host wrote
+        instead of reverting it. An unconfirmed RED still rolls back.
+        """
+        if not (self.snapshot_active or self.worm_locked):
+            raise RuntimeError("No snapshot/WORM quarantine active to release!")
+
+        self.snapshot_active = False
+        self.worm_locked = False
+        self.snapshot_l2p.fill(UNMAPPED_PPN)
+        self.snapshot_epoch.fill(0)
+        self.ppn_pinned.fill(False)
+        np.copyto(self.pre_window_l2p, self.l2p)
+        np.copyto(self.pre_window_epoch, self.allocation_epoch)
+        self.cold_delta_ring.clear()
+        self._sync_reclaim_counts()
+        self._refresh_cold_guard_mask()
+
     def _pop_next_host_block(self) -> int:
         if len(self.free_blocks) <= self.gc_low_watermark_blocks:
             self.run_cold_first_gc(max_blocks=4)
